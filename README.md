@@ -1,10 +1,93 @@
 ## Usage
 ```bash
-# Start or restart ckb every two hours.
-20 */2 * * * cd /home/ckb/scz/ckb-sync && sudo bash sync.sh >> sync.log 2>&1
+# Check the active round every two hours; start a new round when env.txt requests it.
+20 */2 * * * cd /home/ckb/scz/ckb-sync && sudo bash run.sh >> run.log 2>&1
 # Statistics are collected every 20 minutes.
 10,30,50 * * * * cd /home/ckb/scz/ckb-sync && sudo bash get_diff.sh >> get_diff.log 2>&1
 ```
+
+Keep these cron entries unchanged. `run.sh` starts new rounds with public 210
+releases. `get_diff.sh` reports the running node; it does not select a release
+source or version.
+
+## Release source
+
+Scheduled `run.sh` and `run.ps1` always start new rounds from the public
+`nervosnetwork/ckb` repository, selecting the most recently published `v0.210*`
+release. Manual sync defaults to the same public 210 series. Private 211 releases
+are selected only by an explicit argument for that manual invocation:
+
+| Invocation | Repository | Release prefix |
+| --- | --- | --- |
+| Scheduled `run.sh` / `run.ps1` | `nervosnetwork/ckb` | `v0.210*` |
+| Manual sync with no source argument, or `ckb` | `nervosnetwork/ckb` | `v0.210*` |
+| Manual sync with `ckb-private` | `nervosnetwork/ckb-private` | `v0.211*` |
+
+On Linux, the optional third argument selects the source:
+
+```bash
+cd /home/ckb/scz/ckb-sync
+sudo bash sync.sh main 0              # Public 210, mainnet.
+sudo bash sync.sh main 0 ckb          # Explicit public 210, mainnet.
+sudo bash sync.sh main 0 ckb-private  # Private 211, mainnet.
+sudo bash sync.sh test 0 ckb-private  # Private 211, testnet.
+```
+
+On Windows, use `-ReleaseRepo`. The existing third positional argument remains
+the metrics host:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 -ReleaseRepo ckb
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 -ReleaseRepo ckb-private
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 test 0 -ReleaseRepo ckb-private
+# Optional metrics host with a private release:
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 47.131.93.120 -ReleaseRepo ckb-private
+```
+
+Public releases do not require GitHub CLI. For private releases, install `gh`
+and authenticate an account with access to `nervosnetwork/ckb-private`:
+
+```bash
+sudo gh auth login
+sudo gh release list --repo nervosnetwork/ckb-private --limit 5
+```
+
+The supplied Linux cron runs as root, so the manual Linux commands use `sudo`
+too. This keeps cache and report ownership consistent. Private sync therefore
+uses `sudo gh auth login` under that same account, or the GitHub CLI-supported
+`GH_TOKEN` in its execution environment. On Windows, use `gh auth login` as the
+account that runs sync. GitHub CLI release access is separate from Git/SSH access
+used by `git pull`. Both sources provide release packages; compiling CKB is not
+required.
+
+Release lookup, download, and archive validation finish before stopping CKB or
+clearing the target network directory. Downloads are cached separately under
+`.release-cache/ckb` and `.release-cache/ckb-private`. An unavailable release or
+asset fails without falling back to the other source.
+
+A successful manual sync starts a fresh round and clears that network's existing
+data directory. Pause both cron entries while switching rounds, and wait for any
+active runner or collector to finish. After a successful start, mark the round as
+already running before restoring both entries. For private mainnet on Linux:
+
+```bash
+cd /home/ckb/scz/ckb-sync
+sudo bash sync.sh main 0 ckb-private && printf '1\n0\n' | sudo tee env.txt >/dev/null
+```
+
+The `sudo tee` handles `env.txt` created by the root-run cron job.
+
+On Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 -ReleaseRepo ckb-private
+if ($LASTEXITCODE -eq 0) { "1`n0" | Set-Content -Encoding ASCII .\env.txt }
+```
+
+For testnet, use `test` and write mode `2` instead of `1`. Modes `1`/`2` with
+`is_exec=0` let the current manual round continue. After that round completes,
+the next scheduled new round returns to public 210 automatically.
 
 ## Manual Linux restart
 ```bash
@@ -45,6 +128,18 @@ Override it with `CKB_SYNC_METRICS_HOST` or the optional script argument when ne
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 47.131.93.120
 powershell -ExecutionPolicy Bypass -File .\get_diff.ps1 47.131.93.120
+```
+
+## Release-source regression checks
+
+These checks use local fixtures without contacting GitHub or starting CKB:
+
+```bash
+python3 tests/linux-release-sources.Tests.py
+```
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\windows-release-sources.Tests.ps1
 ```
 
 ## Instructions

@@ -8,12 +8,18 @@ param(
     [string]$RestartFlag,
 
     [Parameter(Mandatory = $false, Position = 2)]
-    [string]$MetricsHost = $env:CKB_SYNC_METRICS_HOST
+    [string]$MetricsHost = $env:CKB_SYNC_METRICS_HOST,
+
+    [Parameter(Mandatory = $false, Position = 3)]
+    [ValidateSet("ckb", "ckb-private")]
+    [string]$ReleaseRepo = "ckb",
+
+    [switch]$StopBothNetworks
 )
 
 $ErrorActionPreference = "Stop"
 
-$CkbReleasePattern = "v0.211*"
+$CkbReleasePattern = if ($ReleaseRepo -eq "ckb-private") { "v0.211*" } else { "v0.210*" }
 $MainnetAssumeValidTarget = ""
 $TestnetAssumeValidTarget = ""
 
@@ -108,20 +114,112 @@ function Ensure-MetricsFirewallRule {
 }
 
 function Get-LatestCkbRelease {
-    $releases = Invoke-RestMethod `
-        -Uri "https://api.github.com/repos/nervosnetwork/ckb/releases" `
-        -Headers @{ "User-Agent" = "ckb-sync-windows" }
+    if ($ReleaseRepo -eq "ckb-private") {
+        $json = Invoke-CkbGh -Arguments @("api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases")
+        $releases = $json | ConvertFrom-Json
+    }
+    else {
+        $releases = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/nervosnetwork/ckb/releases" `
+            -Headers @{ "User-Agent" = "ckb-sync-windows" }
+    }
 
     $release = $releases |
-        Where-Object { $_.tag_name -like $CkbReleasePattern } |
+        Where-Object { $_.tag_name -like $CkbReleasePattern -and -not $_.draft -and $_.published_at } |
         Sort-Object { [datetime]$_.published_at } |
         Select-Object -Last 1
 
     if (-not $release) {
-        throw "Cannot find CKB release matching $CkbReleasePattern"
+        throw "Cannot find CKB release matching $CkbReleasePattern in nervosnetwork/$ReleaseRepo"
     }
 
     return $release
+}
+
+function Resolve-ReleaseRepo {
+    param([string]$Value = "ckb")
+
+    if ($Value -notin @("ckb", "ckb-private")) {
+        throw "ReleaseRepo must be ckb or ckb-private"
+    }
+    return $Value
+}
+
+function Invoke-CkbGh {
+    param([string[]]$Arguments)
+
+    $gh = Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $gh) {
+        throw "Private releases require GitHub CLI (gh). Install it and run gh auth login with access to nervosnetwork/ckb-private."
+    }
+
+    # Windows PowerShell represents native stderr as error records. Let gh
+    # finish and check its exit code instead of treating progress as a failure.
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $output = @(& $gh.Source @Arguments)
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    if ($code -ne 0) {
+        throw "GitHub CLI failed (exit=$code). Check gh auth status and access to nervosnetwork/ckb-private."
+    }
+    return ($output -join [Environment]::NewLine)
+}
+
+function Save-CkbReleaseAsset {
+    param([object]$Release, [object]$Asset, [string]$OutFile)
+
+    if ($ReleaseRepo -eq "ckb") {
+        Save-RemoteFileWithRetry -Uri $Asset.browser_download_url -OutFile $OutFile
+        return
+    }
+
+    $downloadDir = Join-Path (Split-Path -Parent $OutFile) ("download-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $downloadDir -ErrorAction Stop | Out-Null
+    try {
+        Invoke-CkbGh -Arguments @(
+            "release", "download", $Release.tag_name,
+            "--repo", "github.com/nervosnetwork/ckb-private",
+            "--pattern", $Asset.name, "--dir", $downloadDir
+        ) | Out-Null
+        $downloaded = Join-Path $downloadDir $Asset.name
+        if (-not (Test-Path -LiteralPath $downloaded) -or (Get-Item -LiteralPath $downloaded).Length -eq 0) {
+            throw "GitHub CLI did not download $($Asset.name)"
+        }
+        Move-Item -LiteralPath $downloaded -Destination $OutFile -Force
+    }
+    finally {
+        Remove-Item -LiteralPath $downloadDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-CkbReleaseArchive {
+    param([string]$Path, [string]$ExpectedDirectory)
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $foundBinary = $false
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName.Replace('\', '/')
+            if ($name.StartsWith('/') -or $name -match '^[a-zA-Z]:' -or ($name -split '/') -contains '..') {
+                throw "Unsafe archive entry: $name"
+            }
+            if ($name -eq "$ExpectedDirectory/ckb.exe" -and $entry.Length -gt 0) { $foundBinary = $true }
+            if ($entry.Length -gt 0) {
+                $stream = $entry.Open()
+                try { $stream.CopyTo([IO.Stream]::Null) } finally { $stream.Dispose() }
+            }
+        }
+        if (-not $foundBinary) { throw "Archive does not contain $ExpectedDirectory/ckb.exe" }
+    }
+    finally {
+        $archive.Dispose()
+    }
 }
 
 function Save-RemoteFileWithRetry {
@@ -278,14 +376,10 @@ else {
     $AssumeValidTarget = $TestnetAssumeValidTarget
 }
 
-$MetricsHost = Resolve-MetricsHost -Value $MetricsHost
-
-Stop-CkbByPort -Port $RpcPort -Label $Label
-Clear-MetricsPort -Port $MetricsPort
-Start-Sleep -Seconds 2
-
+$ReleaseRepo = Resolve-ReleaseRepo -Value $ReleaseRepo
 $release = Get-LatestCkbRelease
 $ckbVersion = $release.tag_name
+Write-Host "Release repository: nervosnetwork/$ReleaseRepo"
 Write-Host "Latest CKB version: $ckbVersion"
 
 $assetName = "ckb_${ckbVersion}_x86_64-pc-windows-msvc.zip"
@@ -294,23 +388,40 @@ if (-not $asset) {
     throw "Cannot find Windows asset: $assetName"
 }
 
-if (-not (Test-Path -LiteralPath $assetName)) {
-    Save-RemoteFileWithRetry -Uri $asset.browser_download_url -OutFile $assetName
+$cacheDir = Join-Path (Get-Location).Path ".release-cache/$ReleaseRepo"
+New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+$assetPath = Join-Path $cacheDir $assetName
+if (-not (Test-Path -LiteralPath $assetPath)) {
+    Save-CkbReleaseAsset -Release $release -Asset $asset -OutFile $assetPath
 }
 else {
-    Write-Host "Using cached asset: $assetName"
+    Write-Host "Using cached asset: $assetPath"
 }
+
+$extractDir = [IO.Path]::GetFileNameWithoutExtension($assetName)
+Test-CkbReleaseArchive -Path $assetPath -ExpectedDirectory $extractDir
+$MetricsHost = Resolve-MetricsHost -Value $MetricsHost
+
+# Prepare the selected package before interrupting either existing network.
+if ($StopBothNetworks) {
+    Stop-CkbByPort -Port 8114 -Label "mainnet"
+    Stop-CkbByPort -Port 8124 -Label "testnet"
+}
+else {
+    Stop-CkbByPort -Port $RpcPort -Label $Label
+}
+Clear-MetricsPort -Port $MetricsPort
+Start-Sleep -Seconds 2
 
 $targetPrefix = if ($Net -eq "main") { "mainnet" } else { "testnet" }
 Get-ChildItem -Directory -Filter "${targetPrefix}_ckb_*_x86_64-pc-windows-msvc" |
     Remove-Item -Recurse -Force
 
-$extractDir = [IO.Path]::GetFileNameWithoutExtension($assetName)
 if (Test-Path -LiteralPath $extractDir) {
     Remove-Item -LiteralPath $extractDir -Recurse -Force
 }
 
-Expand-Archive -LiteralPath $assetName -DestinationPath . -Force
+Expand-Archive -LiteralPath $assetPath -DestinationPath . -Force
 
 $targetDir = "${targetPrefix}_ckb_${ckbVersion}_x86_64-pc-windows-msvc"
 Move-Item -LiteralPath $extractDir -Destination $targetDir -Force
@@ -336,6 +447,7 @@ $ckbExe = Join-Path $targetDir "ckb.exe"
 & $ckbExe --version | Set-Content -LiteralPath $resultLog -Encoding UTF8
 Add-Content -LiteralPath $resultLog -Value "platform: Windows (PowerShell)"
 Add-Content -LiteralPath $resultLog -Value "network: $Label"
+Add-Content -LiteralPath $resultLog -Value "release_repo: nervosnetwork/$ReleaseRepo"
 Add-Content -LiteralPath $resultLog -Value "metrics_target: ${MetricsHost}:$MetricsPort"
 
 Push-Location $targetDir

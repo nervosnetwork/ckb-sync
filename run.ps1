@@ -211,25 +211,22 @@ if ($isExec -eq "0") {
     }
 }
 
-Stop-CkbByPort -Port $PortMainnet -Label "mainnet"
-Stop-CkbByPort -Port $PortTestnet -Label "testnet"
-
 switch ($mode) {
     "1" {
         Write-Host "$currentTime Run mode=1 -> .\sync.ps1 main 0"
-        & .\sync.ps1 main 0
+        & .\sync.ps1 main 0 -ReleaseRepo ckb -StopBothNetworks
     }
     "2" {
         Write-Host "$currentTime Run mode=2 -> .\sync.ps1 test 0"
-        & .\sync.ps1 test 0
+        & .\sync.ps1 test 0 -ReleaseRepo ckb -StopBothNetworks
     }
     "3" {
         Write-Host "$currentTime Run mode=3 -> .\sync.ps1 main 1"
-        & .\sync.ps1 main 1
+        & .\sync.ps1 main 1 -ReleaseRepo ckb -StopBothNetworks
     }
     "4" {
         Write-Host "$currentTime Run mode=4 -> .\sync.ps1 test 1"
-        & .\sync.ps1 test 1
+        & .\sync.ps1 test 1 -ReleaseRepo ckb -StopBothNetworks
     }
     default {
         Write-Host "$currentTime Invalid mode: $mode (should be 1~4)"

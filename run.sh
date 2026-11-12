@@ -68,25 +68,22 @@ if [[ "$is_exec" == "0" ]]; then
 	esac
 fi
 
-kill_ckb $PORT_MAINNET
-kill_ckb $PORT_TESTNET
-
 case "$mode" in
 1)
 	echo "$current_time Run mode=1 → bash sync.sh main 0"
-	bash sync.sh main 0
+	bash sync.sh main 0 ckb --stop-both || exit $?
 	;;
 2)
 	echo "$current_time Run mode=2 → bash sync.sh test 0"
-	bash sync.sh test 0
+	bash sync.sh test 0 ckb --stop-both || exit $?
 	;;
 3)
 	echo "$current_time Run mode=3 → bash sync.sh main 1"
-	bash sync.sh main 1
+	bash sync.sh main 1 ckb --stop-both || exit $?
 	;;
 4)
 	echo "$current_time Run mode=4 → bash sync.sh test 1"
-	bash sync.sh test 1
+	bash sync.sh test 1 ckb --stop-both || exit $?
 	;;
 *)
 	echo "$current_time Invalid mode: $mode (should be 1~4)"

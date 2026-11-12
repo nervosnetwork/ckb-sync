@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Offline sync.sh checks with temporary archives and simulated system tools."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+
+SOURCE = Path(__file__).resolve().parents[1] / "sync.sh"
+DRIVER = r'''
+import json, os, pathlib, shutil, subprocess, sys
+root = pathlib.Path(os.environ["CKB_TEST_FIXTURE"])
+name = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+with (root / "actions.jsonl").open("a") as log:
+    log.write(json.dumps([name, *args]) + "\n")
+if name in ("curl", "gh") and ((root / "fail-api").exists() and (name == "curl" or args[0] == "api")):
+    sys.exit(7)
+if name == "curl":
+    print((root / "ckb.json").read_text())
+elif name == "gh" and args[0] == "api":
+    assert args == ["api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases"], args
+    print((root / "ckb-private.json").read_text())
+elif name in ("wget", "gh"):
+    if (root / "fail-download").exists(): sys.exit(8)
+    if name == "wget":
+        target = pathlib.Path(args[args.index("-O") + 1])
+        asset = args[-1].rsplit("/", 1)[1]
+        repo = "ckb"
+    else:
+        assert args[:2] == ["release", "download"], args
+        assert args[args.index("--repo") + 1] == "github.com/nervosnetwork/ckb-private", args
+        asset = args[args.index("--pattern") + 1]
+        target = pathlib.Path(args[args.index("--dir") + 1]) / asset
+        repo = "ckb-private"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(root / "assets" / repo / asset, target)
+elif name == "sudo":
+    if args[0] == "lsof":
+        print("4142" if any("8114" in arg for arg in args) else "4243")
+    elif args[0] not in ("kill", "chown"):
+        sys.exit(subprocess.call(args))
+elif name == "sed":
+    if args[0] != "-i":
+        sys.exit(subprocess.call([os.environ["CKB_TEST_SED"], *args]))
+elif name == "free":
+    print("Mem: 8Gi 1Gi 7Gi")
+elif name == "lscpu":
+    print("Model name: offline fixture CPU")
+elif name == "lsb_release":
+    print("Description: offline fixture Linux")
+elif name in ("sleep", "setsid"):
+    pass
+elif name == "bash":
+    sys.exit(subprocess.call(["/bin/bash", *args]))
+else:
+    raise AssertionError((name, args))
+'''
+
+
+class LinuxReleaseSources(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="ckb release source tests ")
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "tools"
+        self.bin.mkdir()
+        self.env = dict(os.environ, CKB_TEST_FIXTURE=str(self.root), CKB_TEST_SED=shutil.which("sed"))
+        self.env["PATH"] = str(self.bin)
+        driver = self.bin / "driver.py"
+        driver.write_text(f"#!{sys.executable}\n" + DRIVER)
+        driver.chmod(0o755)
+        for name in ("bash", "curl", "gh", "wget", "sudo", "sed", "free", "lscpu", "lsb_release", "sleep", "setsid"):
+            (self.bin / name).symlink_to(driver)
+        for name in ("jq", "tar", "mkdir", "mktemp", "rmdir", "mv", "cp", "rm", "date", "grep", "cut", "tail", "sort", "xargs"):
+            executable = shutil.which(name)
+            if not executable:
+                self.skipTest(f"Required test utility missing: {name}")
+            (self.bin / name).symlink_to(executable)
+        shutil.copyfile(SOURCE, self.root / "sync.sh")
+        self.old_dir = self.root / "mainnet_ckb_old_x86_64-unknown-linux-gnu"
+        self.old_dir.mkdir()
+        (self.old_dir / "chain-data").write_text("existing round")
+        (self.root / "env.txt").write_text("1\n0\n")
+        self.releases = {}
+        for repo, prefix in (("ckb", "v0.210"), ("ckb-private", "v0.211")):
+            releases = [
+                self.release(repo, prefix + ".0-rc3", "2026-11-12T10:00:00Z"),
+                self.release(repo, "v0.999.0", "2026-12-31T10:00:00Z"),
+                self.release(repo, prefix + ".0-rc1", "2026-11-01T10:00:00Z"),
+            ]
+            draft = self.release(repo, prefix + ".9", "2026-12-31T10:00:00Z")
+            draft["draft"] = True
+            releases.extend([
+                draft,
+                {"tag_name": prefix + ".10", "published_at": None, "assets": []},
+                {"tag_name": prefix + ".11", "published_at": "", "assets": []},
+            ])
+            self.releases[repo] = releases
+            self.write_releases(repo)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def release(self, repo, version, published):
+        asset = f"ckb_{version}_x86_64-unknown-linux-gnu.tar.gz"
+        asset_dir = self.root / "assets" / repo
+        asset_dir.mkdir(parents=True, exist_ok=True)
+        content_dir = self.root / "archive contents" / repo / version
+        content_dir.mkdir(parents=True)
+        ckb = content_dir / "ckb"
+        ckb.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then\n'
+            f"  printf '%s\\n' 'ckb {version} fixture {repo}'\n"
+            'elif [ "$1" = "init" ]; then\n'
+            "  printf '%s\\n' 'spec = \"specs/mainnet.toml\"' 'listen_address = \"127.0.0.1:8114\"' 'modules = [\"Chain\"]' > ckb.toml\n"
+            "fi\n"
+        )
+        ckb.chmod(0o755)
+        with tarfile.open(asset_dir / asset, "w:gz") as archive:
+            archive.add(content_dir, arcname=f"ckb_{version}_x86_64-unknown-linux-gnu")
+        return {"tag_name": version, "published_at": published, "assets": [{"name": asset}]}
+
+    def write_releases(self, repo):
+        (self.root / f"{repo}.json").write_text(json.dumps(self.releases[repo]))
+
+    def run_sync(self, *args):
+        return subprocess.run(
+            ["/bin/bash", "sync.sh", *args], cwd=self.root, env=self.env,
+            capture_output=True, text=True, timeout=15,
+        )
+
+    def actions(self):
+        log = self.root / "actions.jsonl"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def assert_no_stop(self, result):
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(any(action[0] == "sudo" for action in self.actions()), self.actions())
+        self.assertEqual((self.old_dir / "chain-data").read_text(), "existing round")
+        self.assertEqual((self.root / "env.txt").read_text(), "1\n0\n")
+
+    def test_default_is_public_210_and_does_not_need_gh(self):
+        (self.bin / "gh").unlink()
+        (self.root / "release_repo.txt").write_text("ckb-private\n")
+        self.env["CKB_SYNC_RELEASE_REPO"] = "ckb-private"
+        result = self.run_sync("main", "0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Latest CKB version: v0.210.0-rc3", result.stdout)
+        self.assertTrue(any(action[0] == "wget" for action in self.actions()))
+        report = next(self.root.glob("without_restart_result_*.log")).read_text()
+        self.assertIn("release_repo: nervosnetwork/ckb", report)
+        self.assertIn("fixture ckb\n", report)
+        self.assertTrue(any(action[:2] == ["setsid", "-f"] for action in self.actions()))
+
+    def test_private_211_and_stop_both_use_authenticated_gh(self):
+        result = self.run_sync("test", "1", "ckb-private", "--stop-both")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Latest CKB version: v0.211.0-rc3", result.stdout)
+        self.assertFalse(any(action[0] in ("wget", "curl") for action in self.actions()))
+        self.assertIn(["sudo", "kill", "4142"], self.actions())
+        self.assertIn(["sudo", "kill", "4243"], self.actions())
+        actions = self.actions()
+        for pid in ("4142", "4243"):
+            term = actions.index(["sudo", "kill", pid])
+            wait = actions.index(["sleep", "10"], term)
+            force = actions.index(["sudo", "kill", "-9", pid], wait)
+            first_cleanup = next(i for i, action in enumerate(actions) if action[:2] == ["sudo", "rm"])
+            self.assertLess(term, wait)
+            self.assertLess(wait, force)
+            self.assertLess(force, first_cleanup)
+        self.assertTrue(self.old_dir.exists(), "Testnet initialization must preserve mainnet data")
+        report = next(self.root.glob("result_*.log")).read_text()
+        self.assertIn("release_repo: nervosnetwork/ckb-private", report)
+        self.assertIn("fixture ckb-private\n", report)
+
+    def test_missing_release_or_asset_never_stops_either_network(self):
+        for missing in ("release", "asset"):
+            with self.subTest(missing=missing):
+                self.releases["ckb-private"] = [] if missing == "release" else [
+                    {"tag_name": "v0.211.0-rc3", "published_at": "2026-11-12T10:00:00Z", "assets": []}
+                ]
+                self.write_releases("ckb-private")
+                self.assert_no_stop(self.run_sync("main", "0", "ckb-private", "--stop-both"))
+
+    def test_private_auth_download_and_archive_failures_preserve_existing_round(self):
+        for failure in ("missing-gh", "fail-api", "fail-download", "invalid-archive", "unrelated-archive"):
+            with self.subTest(failure=failure):
+                gh_path = self.bin / "gh"
+                marker = self.root / failure
+                if failure == "missing-gh":
+                    gh_path.unlink()
+                elif failure in ("invalid-archive", "unrelated-archive"):
+                    cache = self.root / ".release-cache/ckb-private"
+                    cache.mkdir(parents=True, exist_ok=True)
+                    path = cache / "ckb_v0.211.0-rc3_x86_64-unknown-linux-gnu.tar.gz"
+                    if failure == "invalid-archive":
+                        path.write_text("broken archive")
+                    else:
+                        with tarfile.open(path, "w:gz") as archive:
+                            archive.add(self.root / "env.txt", arcname="unrelated/file")
+                else:
+                    marker.touch()
+                self.assert_no_stop(self.run_sync("main", "0", "ckb-private"))
+                if failure == "missing-gh":
+                    gh_path.symlink_to(self.bin / "driver.py")
+                elif marker.exists():
+                    marker.unlink()
+
+    def test_same_tag_caches_are_separate_between_repositories(self):
+        # Same prefix can be chosen by both sources later. Use a private fixture
+        # matching its current 211 prefix while seeding a public cache/legacy tar
+        # with identical filename to prove source isolation independently of tags.
+        version = "v0.211.0-rc3"
+        asset = f"ckb_{version}_x86_64-unknown-linux-gnu.tar.gz"
+        public_asset = self.root / "assets/ckb" / asset
+        self.release("ckb", version, "2026-11-12T10:00:00Z")
+        public_cache = self.root / ".release-cache/ckb"
+        public_cache.mkdir(parents=True)
+        shutil.copyfile(public_asset, public_cache / asset)
+        shutil.copyfile(public_asset, self.root / asset)
+        result = self.run_sync("main", "0", "ckb-private")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(any(action[:3] == ["gh", "release", "download"] for action in self.actions()))
+        report = next(self.root.glob("without_restart_result_*.log")).read_text()
+        self.assertIn("fixture ckb-private\n", report)
+        self.assertTrue((public_cache / asset).exists())
+        self.assertTrue((self.root / ".release-cache/ckb-private" / asset).exists())
+
+    def test_invalid_source_or_internal_switch_is_rejected_before_requests(self):
+        for args in (("main", "0", "other"), ("main", "0", "ckb", "invalid")):
+            self.assert_no_stop(self.run_sync(*args))
+        self.assertEqual(self.actions(), [])
+
+    def test_scheduled_run_always_requests_public_and_keeps_state_when_preflight_fails(self):
+        shutil.copyfile(SOURCE.parent / "run.sh", self.root / "run.sh")
+        (self.root / "sync.sh").write_text("#!/bin/bash\nexit 7\n")
+        (self.root / "release_repo.txt").write_text("ckb-private\n")
+        self.env["CKB_SYNC_RELEASE_REPO"] = "ckb-private"
+        for mode, net, restart in (("1", "main", "0"), ("2", "test", "0"), ("3", "main", "1"), ("4", "test", "1")):
+            with self.subTest(mode=mode):
+                log = self.root / "actions.jsonl"
+                if log.exists():
+                    log.unlink()
+                state = f"{mode}\n1\n"
+                (self.root / "env.txt").write_text(state)
+                result = subprocess.run(
+                    ["/bin/bash", "run.sh"], cwd=self.root, env=self.env,
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+                self.assertIn(["bash", "sync.sh", net, restart, "ckb", "--stop-both"], self.actions())
+                self.assertFalse(any(action[0] == "sudo" for action in self.actions()))
+                self.assertEqual((self.root / "env.txt").read_text(), state)
+                self.assertEqual((self.old_dir / "chain-data").read_text(), "existing round")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

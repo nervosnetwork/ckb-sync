@@ -3,12 +3,24 @@
 # 用法：
 #   bash sync.sh main 0   # mainnet，不重启
 #   bash sync.sh test 1   # testnet，重启
+#   bash sync.sh main 0 ckb-private   # 从私有 Release 下载
 
 NET="$1"
 RESTART_FLAG="$2"
 
-if [[ "$NET" != "main" && "$NET" != "test" ]]; then
-	echo "用法: bash sync.sh [main|test] [0|1]"
+if [[ $# -gt 4 || ( "$NET" != "main" && "$NET" != "test" ) ]]; then
+	echo "用法: bash sync.sh [main|test] [0|1] [ckb|ckb-private]"
+	exit 1
+fi
+if [[ -n "${4:-}" && "${4:-}" != "--stop-both" ]]; then
+	echo "Invalid internal stop option: ${4}" >&2
+	exit 1
+fi
+
+release_repo="${3:-}"
+release_repo="${release_repo:-ckb}"
+if [[ "$release_repo" != "ckb" && "$release_repo" != "ckb-private" ]]; then
+	echo "发布源必须是 ckb 或 ckb-private: $release_repo" >&2
 	exit 1
 fi
 
@@ -18,24 +30,42 @@ if [[ "$RESTART_FLAG" != "0" && "$RESTART_FLAG" != "1" ]]; then
 fi
 
 # 0x0000000000000000000000000000000000000000000000000000000000000000
-ckb_version_prefix="v0.211"
+ckb_version_prefix="v0.210"
+if [[ "$release_repo" == "ckb-private" ]]; then
+	ckb_version_prefix="v0.211"
+fi
 mainnet_assume_valid_target=""
 testnet_assume_valid_target=""
 
 # -------- 仅杀掉目标网络端口上的 ckb --------
 kill_ckb_by_port() {
-	local port="$1" label="$2"
+	local port="$1" label="$2" graceful="${3:-}"
 	if [[ -z "$port" || ! "$port" =~ ^[0-9]+$ ]]; then
 		echo "$(TZ='Asia/Shanghai' date "+%Y-%m-%d %H:%M:%S") [WARN] $label: invalid port '$port', skip kill"
 		return 0
 	fi
 	local pids
-	pids=$(sudo lsof -ti:"$port" 2>/dev/null || true)
+	if [[ "$graceful" == "graceful" ]]; then
+		pids=$(sudo lsof -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u)
+	else
+		pids=$(sudo lsof -ti:"$port" 2>/dev/null || true)
+	fi
 	if [[ -n "$pids" ]]; then
 		for i in $pids; do
 			echo "$(TZ='Asia/Shanghai' date "+%Y-%m-%d %H:%M:%S") killed the $label ckb $i"
 			sudo kill "$i" || true
 		done
+		if [[ "$graceful" == "graceful" ]]; then
+			# Match run.sh's scheduled restart: allow database shutdown before
+			# forcing any process that is still listening on the RPC port.
+			sleep 10
+			local still_alive
+			still_alive=$(sudo lsof -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u)
+			for i in $still_alive; do
+				echo "$(TZ='Asia/Shanghai' date "+%Y-%m-%d %H:%M:%S") still alive -> force killing $label ckb $i"
+				sudo kill -9 "$i" 2>/dev/null || true
+			done
+		fi
 	fi
 }
 
@@ -58,23 +88,88 @@ else
 	ASSUME_VALID_TARGET_REPORT="$ASSUME_VALID_TARGET"
 fi
 
-# 先杀掉目标网络
-kill_ckb_by_port "$RPC_PORT" "$LABEL"
-sleep 2
+# -------- 确认版本和安装包成功后，再停止现有节点 --------
+if [[ "$release_repo" == "ckb-private" ]]; then
+	if ! command -v gh >/dev/null 2>&1; then
+		echo "私有发布源需要 GitHub CLI (gh)，请先安装并登录有访问权限的账号" >&2
+		exit 1
+	fi
+	if ! releases_json=$(gh api --hostname github.com "repos/nervosnetwork/$release_repo/releases"); then
+		echo "无法读取私有 Release，请检查 gh 登录状态或 GH_TOKEN 权限" >&2
+		exit 1
+	fi
+else
+	if ! releases_json=$(curl -fsS "https://api.github.com/repos/nervosnetwork/ckb/releases"); then
+		echo "无法读取公开 Release" >&2
+		exit 1
+	fi
+fi
 
-# -------- 获取并解包 CKB --------
-ckb_version=$(
-	curl -s https://api.github.com/repos/nervosnetwork/ckb/releases |
-		jq --arg vp "$ckb_version_prefix" -r '.[] | select(.tag_name | startswith($vp)) |
-      {tag_name, published_at} | "\(.published_at) \(.tag_name)"' |
-		sort | tail -n 1 | cut -d " " -f2
-)
+if ! release_json=$(printf '%s' "$releases_json" | jq -ce --arg vp "$ckb_version_prefix" \
+	'[.[] | select(.draft != true and .published_at != null and .published_at != "") | select(.tag_name | startswith($vp))] | sort_by([.published_at, .tag_name]) | last // empty'); then
+	echo "Cannot find CKB release matching $ckb_version_prefix in nervosnetwork/$release_repo" >&2
+	exit 1
+fi
+ckb_version=$(printf '%s' "$release_json" | jq -r '.tag_name')
+echo "Release repository: nervosnetwork/$release_repo"
 echo "Latest CKB version: $ckb_version"
 tar_name="ckb_${ckb_version}_x86_64-unknown-linux-gnu.tar.gz"
 
-if [ ! -f "$tar_name" ]; then
-	wget -q "https://github.com/nervosnetwork/ckb/releases/download/${ckb_version}/${tar_name}"
+if ! printf '%s' "$release_json" | jq -e --arg name "$tar_name" '.assets[]? | select(.name == $name)' >/dev/null; then
+	echo "Cannot find Linux asset: $tar_name" >&2
+	exit 1
 fi
+
+cache_dir=".release-cache/$release_repo"
+archive_path="$cache_dir/$tar_name"
+mkdir -p "$cache_dir" || exit 1
+if [[ ! -f "$archive_path" ]]; then
+	download_dir=$(mktemp -d "$cache_dir/.download.XXXXXX") || exit 1
+	if [[ "$release_repo" == "ckb-private" ]]; then
+		if ! gh release download "$ckb_version" --repo "github.com/nervosnetwork/$release_repo" --pattern "$tar_name" --dir "$download_dir"; then
+			rm -rf -- "$download_dir"
+			exit 1
+		fi
+	elif ! wget -q -O "$download_dir/$tar_name" "https://github.com/nervosnetwork/ckb/releases/download/${ckb_version}/${tar_name}"; then
+		rm -rf -- "$download_dir"
+		exit 1
+	fi
+	if [[ ! -s "$download_dir/$tar_name" ]] || ! mv "$download_dir/$tar_name" "$archive_path"; then
+		rm -rf -- "$download_dir"
+		exit 1
+	fi
+	rmdir "$download_dir" || exit 1
+fi
+if ! archive_files=$(tar -tzf "$archive_path"); then
+	echo "Invalid CKB archive: $archive_path; remove this cached file and retry" >&2
+	exit 1
+fi
+expected_dir="ckb_${ckb_version}_x86_64-unknown-linux-gnu"
+has_ckb_binary=0
+while IFS= read -r archive_entry; do
+	archive_entry="${archive_entry#./}"
+	if [[ "$archive_entry" == /* || "$archive_entry" == .. || "$archive_entry" == ../* || "$archive_entry" == */../* || "$archive_entry" == */.. ]]; then
+		echo "Invalid path in CKB archive: $archive_entry" >&2
+		exit 1
+	fi
+	if [[ "$archive_entry" != "$expected_dir" && "$archive_entry" != "$expected_dir/"* ]]; then
+		echo "Unexpected directory in CKB archive: $archive_entry" >&2
+		exit 1
+	fi
+	if [[ "$archive_entry" == "$expected_dir/ckb" ]]; then has_ckb_binary=1; fi
+done <<< "$archive_files"
+if [[ "$has_ckb_binary" != 1 ]]; then
+	echo "Cannot find $expected_dir/ckb in CKB archive: $archive_path" >&2
+	exit 1
+fi
+
+if [[ "${4:-}" == "--stop-both" ]]; then
+	kill_ckb_by_port 8114 mainnet graceful
+	kill_ckb_by_port 8124 testnet graceful
+else
+	kill_ckb_by_port "$RPC_PORT" "$LABEL"
+fi
+sleep 2
 
 # 仅清理本次要用到的网络目录（包含历史的），避免无谓删除另一网络目录
 if [[ "$NET" == "main" ]]; then
@@ -85,8 +180,7 @@ fi
 
 # 解包一次，然后拷贝/移动出目标目录
 sudo rm -rf "ckb_${ckb_version}_x86_64-unknown-linux-gnu"
-tar xzf "${tar_name}"
-rm -f "${tar_name}"
+tar xzf "$archive_path" || exit 1
 
 if [[ "$NET" == "main" ]]; then
 	cp -r "ckb_${ckb_version}_x86_64-unknown-linux-gnu" "mainnet_ckb_${ckb_version}_x86_64-unknown-linux-gnu"
@@ -120,6 +214,7 @@ if [[ "$NET" == "main" ]]; then
 else
 	"./testnet_ckb_${ckb_version}_x86_64-unknown-linux-gnu/ckb" --version >"$result_log"
 fi
+echo "release_repo: nervosnetwork/$release_repo" >>"$result_log"
 
 # -------- 初始化 & 修改 ckb.toml --------
 if [[ "$NET" == "main" ]]; then

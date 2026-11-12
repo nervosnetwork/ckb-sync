@@ -6,6 +6,7 @@ result_*
 sync.log
 ckb-sync-run.log
 update_scripts.log
+.release-cache/
 *.report.lock
 kubernetes/ckb
 kubernetes/Dockerfile

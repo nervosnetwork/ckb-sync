@@ -45,6 +45,75 @@ mode=1    mainnet without-restart
 is_exec=0 do not start/reinitialize again in this round
 ```
 
+## Public and private releases
+
+Scheduled `run.ps1` always starts new rounds from the public
+`nervosnetwork/ckb` repository, selecting the most recently published `v0.210*`
+release. Manual `sync.ps1` defaults to the same public 210 series. Select private
+211 releases explicitly for one manual invocation:
+
+```powershell
+# Default or explicit public 210, mainnet.
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 -ReleaseRepo ckb
+
+# Private 211, mainnet or testnet.
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 -ReleaseRepo ckb-private
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 test 0 -ReleaseRepo ckb-private
+
+# The existing third positional argument remains the metrics host.
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 47.131.93.120 -ReleaseRepo ckb-private
+```
+
+Private sync selects the most recently published `v0.211*` release from
+`nervosnetwork/ckb-private`. The source choice applies only to that invocation;
+later scheduled new rounds use public 210. On Linux, the corresponding manual
+commands are `sudo bash sync.sh main 0 ckb-private` and
+`sudo bash sync.sh test 0 ckb-private`.
+
+Public downloads do not require GitHub CLI. Private downloads require `gh` to be
+installed and authenticated with access to `nervosnetwork/ckb-private`:
+
+```powershell
+gh auth login
+gh release list --repo nervosnetwork/ckb-private --limit 5
+```
+
+Authenticate as the same Windows account that runs the manual sync command.
+Alternatively, configure the GitHub CLI-supported `GH_TOKEN` environment variable
+for that account. The supplied Linux cron runs as root, so Linux manual sync
+also uses `sudo`; authenticate private access once with `sudo gh auth login`
+and check it with `sudo gh release list --repo nervosnetwork/ckb-private --limit 5`.
+GitHub CLI release access is separate from the Git/SSH access used by `git pull`.
+Both sources provide prebuilt release packages, so compilation is not required.
+
+The source choice limits both release lookup and download; failures do not cause
+a fallback to the other repository. Downloads are cached separately in
+`.release-cache/ckb` and `.release-cache/ckb-private`. The scripts finish release
+lookup, download, and archive validation before stopping an existing node or
+clearing its network directory. A successful new round then clears that network's
+data directory and starts syncing from scratch.
+
+Pause the scheduled runner and collector while switching rounds, and wait for
+active invocations to finish. Only after a successful start, mark that round as
+already running before restoring collection and the timer. For private mainnet:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 -ReleaseRepo ckb-private
+if ($LASTEXITCODE -eq 0) { "1`n0" | Set-Content -Encoding ASCII .\env.txt }
+```
+
+For testnet, use `test` and set the first line of `env.txt` to `2`. The timer leaves
+a running mode `1`/`2` round in place. Once collection completes that round and advances
+`env.txt`, the next scheduled new round uses public 210 again. Ensure the chosen
+mode is enabled in `mode_sequence.txt`.
+
+Offline release-source regression checks:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\windows-release-sources.Tests.ps1
+```
+
 ## Mode sequence
 
 Windows keeps the same four mode IDs as Ubuntu, but the active cycle is configured in `mode_sequence.txt`:
@@ -100,8 +169,9 @@ local edit conflicts with an upstream change, resolve it manually before updates
 can resume. `env.txt`, credentials, and node data are preserved.
 
 Updating scripts does not restart or upgrade a running CKB process. The existing
-round finishes normally; the next round uses `sync.ps1` and its `v0.211*` release
-selection. Each collector invocation loads `get_diff.ps1` from disk after the
+round finishes normally; the next scheduled new round uses public `v0.210*`
+releases. Private `v0.211*` releases require a manual `-ReleaseRepo ckb-private`
+invocation. Each collector invocation loads `get_diff.ps1` from disk after the
 check. Changes to an entry point itself take effect on its next invocation;
 changes to the long-running `get_diff_loop.ps1` require restarting that loop.
 
