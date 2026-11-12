@@ -9,12 +9,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "sync.sh"
 DRIVER = r'''
-import json, os, pathlib, shutil, subprocess, sys
+import fcntl, json, os, pathlib, shutil, subprocess, sys
 root = pathlib.Path(os.environ["CKB_TEST_FIXTURE"])
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -23,7 +24,17 @@ with (root / "actions.jsonl").open("a") as log:
 if name in ("curl", "gh") and ((root / "fail-api").exists() and (name == "curl" or args[0] == "api")):
     sys.exit(7)
 if name == "curl":
-    print((root / "ckb.json").read_text())
+    if any("local_node_info" in arg for arg in args):
+        response = root / "rpc-response.json"
+        if response.exists():
+            print(response.read_text())
+        else:
+            actions = [json.loads(line) for line in (root / "actions.jsonl").read_text().splitlines()]
+            sync = next(action for action in reversed(actions) if action[:2] == ["bash", "sync.sh"])
+            version = "0.211.0-rc3" if sync[4] == "ckb-private" else "0.210.0"
+            print(json.dumps({"result": {"version": version}}))
+    else:
+        print((root / "ckb.json").read_text())
 elif name == "gh" and args[0] == "api":
     assert args == ["api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases"], args
     print((root / "ckb-private.json").read_text())
@@ -47,7 +58,12 @@ elif name == "sudo":
     elif args[0] not in ("kill", "chown"):
         sys.exit(subprocess.call(args))
 elif name == "sed":
-    if args[0] != "-i":
+    if args[:2] == ["-i", "2s/.*/0/"]:
+        target = pathlib.Path(args[2])
+        lines = target.read_text().splitlines()
+        lines[1] = "0"
+        target.write_text("\n".join(lines) + "\n")
+    elif args[0] != "-i":
         sys.exit(subprocess.call([os.environ["CKB_TEST_SED"], *args]))
 elif name == "free":
     print("Mem: 8Gi 1Gi 7Gi")
@@ -57,7 +73,19 @@ elif name == "lsb_release":
     print("Description: offline fixture Linux")
 elif name in ("sleep", "setsid"):
     pass
+elif name == "flock":
+    try:
+        fcntl.flock(int(args[-1]), fcntl.LOCK_EX | (fcntl.LOCK_NB if "-n" in args else 0))
+    except BlockingIOError:
+        sys.exit(1)
 elif name == "bash":
+    try:
+        os.fstat(9)
+        inherited_fd = "open"
+    except OSError:
+        inherited_fd = "closed"
+    with (root / "actions.jsonl").open("a") as log:
+        log.write(json.dumps(["bash_fd9", inherited_fd]) + "\n")
     sys.exit(subprocess.call(["/bin/bash", *args]))
 else:
     raise AssertionError((name, args))
@@ -75,9 +103,9 @@ class LinuxReleaseSources(unittest.TestCase):
         driver = self.bin / "driver.py"
         driver.write_text(f"#!{sys.executable}\n" + DRIVER)
         driver.chmod(0o755)
-        for name in ("bash", "curl", "gh", "wget", "sudo", "sed", "free", "lscpu", "lsb_release", "sleep", "setsid"):
+        for name in ("bash", "curl", "flock", "gh", "wget", "sudo", "sed", "free", "lscpu", "lsb_release", "sleep", "setsid"):
             (self.bin / name).symlink_to(driver)
-        for name in ("jq", "tar", "mkdir", "mktemp", "rmdir", "mv", "cp", "rm", "date", "grep", "cut", "tail", "sort", "xargs"):
+        for name in ("dirname", "jq", "tar", "mkdir", "mktemp", "rmdir", "mv", "cp", "rm", "date", "grep", "cut", "tail", "sort", "xargs"):
             executable = shutil.which(name)
             if not executable:
                 self.skipTest(f"Required test utility missing: {name}")
@@ -259,6 +287,164 @@ class LinuxReleaseSources(unittest.TestCase):
                 self.assertFalse(any(action[0] == "sudo" for action in self.actions()))
                 self.assertEqual((self.root / "env.txt").read_text(), state)
                 self.assertEqual((self.old_dir / "chain-data").read_text(), "existing round")
+
+    def prepare_run_fixture(self, exit_code=0):
+        shutil.copyfile(SOURCE.parent / "run.sh", self.root / "run.sh")
+        (self.root / "sync.sh").write_text(f"#!/bin/bash\nexit {exit_code}\n")
+
+    def run_wrapper(self, *args, from_other_directory=False):
+        other = self.root / "different working directory"
+        if from_other_directory:
+            other.mkdir(exist_ok=True)
+        return subprocess.run(
+            ["/bin/bash", str(self.root / "run.sh"), *args],
+            cwd=other if from_other_directory else self.root, env=self.env,
+            capture_output=True, text=True, timeout=15,
+        )
+
+    def clear_actions(self):
+        log = self.root / "actions.jsonl"
+        if log.exists():
+            log.unlink()
+
+    def test_manual_source_forces_new_mainnet_round_and_updates_state(self):
+        self.prepare_run_fixture()
+        for source in ("ckb", "ckb-private"):
+            for existing_mode in ("1", "2", "3"):
+                with self.subTest(source=source, existing_mode=existing_mode):
+                    self.clear_actions()
+                    (self.root / "env.txt").write_text(f"{existing_mode}\n0\n")
+                    result = self.run_wrapper(source, from_other_directory=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(["bash", "sync.sh", "main", "0", source, "--stop-both"], self.actions())
+                    self.assertEqual((self.root / "env.txt").read_text(), "1\n0\n")
+                    self.assertFalse((self.root / "different working directory/env.txt").exists())
+
+    def test_manual_success_creates_missing_state_after_sync(self):
+        self.prepare_run_fixture()
+        (self.root / "env.txt").unlink()
+        result = self.run_wrapper("ckb-private")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(["bash", "sync.sh", "main", "0", "ckb-private", "--stop-both"], self.actions())
+        self.assertEqual((self.root / "env.txt").read_text(), "1\n0\n")
+
+    def test_manual_failure_preserves_existing_or_missing_state(self):
+        self.prepare_run_fixture(exit_code=7)
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                self.clear_actions()
+                state_path = self.root / "env.txt"
+                if missing:
+                    state_path.unlink()
+                else:
+                    state_path.write_text("2\n0\n")
+                result = self.run_wrapper("ckb-private")
+                self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+                self.assertIn(["bash", "sync.sh", "main", "0", "ckb-private", "--stop-both"], self.actions())
+                self.assertFalse(any(action[0] == "sudo" for action in self.actions()))
+                if missing:
+                    self.assertFalse(state_path.exists())
+                else:
+                    self.assertEqual(state_path.read_text(), "2\n0\n")
+                self.assertEqual((self.old_dir / "chain-data").read_text(), "existing round")
+
+    def test_failed_rpc_readiness_preserves_state_and_releases_lock(self):
+        self.prepare_run_fixture()
+        for response in ({"result": {}}, {"result": {"version": "0.210.0"}}):
+            for missing in (False, True):
+                with self.subTest(response=response, missing=missing):
+                    self.clear_actions()
+                    state_path = self.root / "env.txt"
+                    if missing:
+                        state_path.unlink()
+                    else:
+                        state_path.write_text("2\n0\n")
+                    (self.root / "rpc-response.json").write_text(json.dumps(response))
+                    result = self.run_wrapper("ckb-private")
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("env.txt was not updated", result.stderr)
+                    self.assertIn(["bash", "sync.sh", "main", "0", "ckb-private", "--stop-both"], self.actions())
+                    if missing:
+                        self.assertFalse(state_path.exists())
+                    else:
+                        self.assertEqual(state_path.read_text(), "2\n0\n")
+                    self.assertEqual((self.old_dir / "chain-data").read_text(), "existing round")
+                    # A fresh no-op scheduled call proves the failed manual
+                    # process released its lock instead of blocking cron.
+                    state_path.write_text("1\n0\n")
+                    self.clear_actions()
+                    scheduled = self.run_wrapper()
+                    self.assertEqual(scheduled.returncode, 0, scheduled.stdout + scheduled.stderr)
+                    self.assertIn("No restart for ckb in this test round", scheduled.stdout)
+                    self.assertFalse(any(action[0] == "bash" for action in self.actions()))
+
+    def test_invalid_manual_source_or_extra_arguments_do_not_create_state(self):
+        self.prepare_run_fixture()
+        (self.root / "env.txt").unlink()
+        for args in (("other",), ("ckb-private", "extra")):
+            with self.subTest(args=args):
+                result = self.run_wrapper(*args)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse((self.root / "env.txt").exists())
+                self.assertEqual(self.actions(), [])
+                self.assertEqual((self.old_dir / "chain-data").read_text(), "existing round")
+
+    def test_private_manual_round_is_not_restarted_and_next_pending_round_is_public(self):
+        self.prepare_run_fixture()
+        result = self.run_wrapper("ckb-private")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.clear_actions()
+        result = self.run_wrapper()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("No restart for ckb in this test round", result.stdout)
+        self.assertFalse(any(action[0] in ("bash", "sudo", "curl", "gh", "wget") for action in self.actions()))
+        self.assertEqual((self.root / "env.txt").read_text(), "1\n0\n")
+        (self.root / "env.txt").write_text("2\n1\n")
+        result = self.run_wrapper()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(["bash", "sync.sh", "test", "0", "ckb", "--stop-both"], self.actions())
+        self.assertEqual((self.root / "env.txt").read_text(), "2\n0\n")
+
+    def test_manual_run_excludes_scheduled_starts_and_collectors_without_leaking_lock_to_child(self):
+        self.prepare_run_fixture()
+        shutil.copyfile(SOURCE.parent / "get_diff.sh", self.root / "get_diff.sh")
+        (self.root / "env.txt").write_text("2\n0\n")
+        code = (
+            "import os, pathlib, time; "
+            "pathlib.Path(os.environ['CKB_TEST_FIXTURE']).joinpath('sync-ready').touch(); "
+            "time.sleep(3)"
+        )
+        (self.root / "sync.sh").write_text(f"#!/bin/bash\n'{sys.executable}' -c \"{code}\"\n")
+        manual = subprocess.Popen(
+            ["/bin/bash", str(self.root / "run.sh"), "ckb-private"], cwd=self.root,
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            ready = self.root / "sync-ready"
+            deadline = time.monotonic() + 5
+            while not ready.exists() and manual.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "Manual fixture did not enter sync while holding its lock")
+            scheduled = self.run_wrapper()
+            self.assertEqual(scheduled.returncode, 0, scheduled.stdout + scheduled.stderr)
+            self.assertEqual((self.root / "env.txt").read_text(), "2\n0\n")
+            collector = subprocess.run(
+                ["/bin/bash", str(self.root / "get_diff.sh")], cwd=self.root,
+                env=self.env, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(collector.returncode, 0, collector.stdout + collector.stderr)
+            self.assertFalse(any(action[0] == "curl" for action in self.actions()), self.actions())
+            sync_calls = [action for action in self.actions() if action[:2] == ["bash", "sync.sh"]]
+            self.assertEqual(sync_calls, [["bash", "sync.sh", "main", "0", "ckb-private", "--stop-both"]])
+            self.assertIn(["bash_fd9", "closed"], self.actions())
+            self.assertNotIn(["bash_fd9", "open"], self.actions())
+            stdout, stderr = manual.communicate(timeout=8)
+            self.assertEqual(manual.returncode, 0, stdout + stderr)
+            self.assertEqual((self.root / "env.txt").read_text(), "1\n0\n")
+        finally:
+            if manual.poll() is None:
+                manual.terminate()
+                manual.communicate(timeout=5)
 
 
 if __name__ == "__main__":

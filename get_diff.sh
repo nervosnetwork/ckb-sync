@@ -1,5 +1,16 @@
 #!/bin/bash
 
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
+exec 9> .ckb-sync-run.lock || exit 1
+if ! command -v flock >/dev/null 2>&1; then
+	echo "需要 util-linux 提供的 flock 命令" >&2
+	exit 1
+fi
+if ! flock -n 9; then
+	echo "[info] A sync/report task is running; skip this collection"
+	exit 0
+fi
+
 current_day=$(TZ='Asia/Shanghai' date "+%Y-%m-%d")
 
 if [[ -e "diff_${current_day}.log" && ! -w "diff_${current_day}.log" ]]; then

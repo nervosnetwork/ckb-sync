@@ -10,9 +10,31 @@ Keep these cron entries unchanged. `run.sh` starts new rounds with public 210
 releases. `get_diff.sh` reports the running node; it does not select a release
 source or version.
 
+For a one-off private 211 mainnet round, use:
+
+```bash
+cd /home/ckb/scz/ckb-sync && git pull --ff-only && sudo bash run.sh ckb-private
+```
+
+`run.sh ckb-private` always starts a fresh mainnet round without periodic
+restarts, even when `env.txt` says a previous round is already running. After
+the mainnet RPC reports the selected version series, it creates or updates
+`env.txt` to `1` and `0`. A failed
+start preserves the previous state. The source choice applies only to this
+invocation; subsequent scheduled new rounds still select public 210.
+
+Use `sudo bash run.sh ckb` to manually start a fresh public 210 mainnet round.
+With no arguments, `sudo bash run.sh` keeps following `env.txt` as before; it
+selects public 210 whenever a new round is needed.
+
+`run.sh` and `get_diff.sh` share a per-directory lock. A manual run waits for an
+active runner or collector to finish; scheduled invocations skip while startup
+is in progress. The two cron entries can stay enabled when using `run.sh`.
+Private startup requires `sudo gh auth login` with private repository access.
+
 ## Release source
 
-Scheduled `run.sh` and `run.ps1` always start new rounds from the public
+Scheduled no-argument `run.sh` and `run.ps1` always start new rounds from the public
 `nervosnetwork/ckb` repository, selecting the most recently published `v0.210*`
 release. Manual sync defaults to the same public 210 series. Private 211 releases
 are selected only by an explicit argument for that manual invocation:
@@ -23,7 +45,8 @@ are selected only by an explicit argument for that manual invocation:
 | Manual sync with no source argument, or `ckb` | `nervosnetwork/ckb` | `v0.210*` |
 | Manual sync with `ckb-private` | `nervosnetwork/ckb-private` | `v0.211*` |
 
-On Linux, the optional third argument selects the source:
+On Linux, prefer `run.sh ckb-private` above for automatic round-state updates.
+The lower-level `sync.sh` keeps its optional third source argument:
 
 ```bash
 cd /home/ckb/scz/ckb-sync
@@ -67,9 +90,10 @@ clearing the target network directory. Downloads are cached separately under
 asset fails without falling back to the other source.
 
 A successful manual sync starts a fresh round and clears that network's existing
-data directory. Pause both cron entries while switching rounds, and wait for any
-active runner or collector to finish. After a successful start, mark the round as
-already running before restoring both entries. For private mainnet on Linux:
+data directory. `run.sh ckb-private` handles the shared lock and `env.txt` update
+automatically. If calling `sync.sh` directly instead, pause both cron entries and
+wait for active invocations to finish; then mark the round as already running
+before restoring the entries. The lower-level private mainnet command is:
 
 ```bash
 cd /home/ckb/scz/ckb-sync
