@@ -72,6 +72,39 @@ If `env.txt` contains a mode that is not enabled by `mode_sequence.txt`, `run.ps
 
 Do not put `sync.ps1` in a timer. `sync.ps1` kills the existing CKB process, deletes the network directory, initializes a fresh directory, and starts syncing from scratch.
 
+## Automatic script updates
+
+`run.ps1` and `get_diff_task.ps1` call `update_scripts.ps1` before their existing
+work. The helper runs `git pull --ff-only --no-rebase` against the current
+branch's configured upstream. Both entry points share a last-success timestamp
+and lock under `.git`: after a successful check, the next check runs on the first
+scheduled invocation at least six hours later. No extra scheduled task is needed.
+
+Git must be installed and the Windows account running the existing tasks must
+already have noninteractive access to the upstream repository. Use that same
+account to deploy and check the helper, once these changes are on the upstream
+branch:
+
+```powershell
+cd C:\project\ckb-sync
+git pull --ff-only
+powershell -NoProfile -ExecutionPolicy Bypass -File .\update_scripts.ps1 -Force
+Get-Content .\update_scripts.log -Tail 20
+```
+
+Look for `update_done before=<commit> after=<commit>`. Equal commits mean the
+checkout was already current. A failed pull logs `update_failed`, keeps the
+existing task running, and retries at its next invocation. Git commands time out
+after 60 seconds. The helper never resets, cleans, or stashes local files; if a
+local edit conflicts with an upstream change, resolve it manually before updates
+can resume. `env.txt`, credentials, and node data are preserved.
+
+Updating scripts does not restart or upgrade a running CKB process. The existing
+round finishes normally; the next round uses `sync.ps1` and its `v0.211*` release
+selection. Each collector invocation loads `get_diff.ps1` from disk after the
+check. Changes to an entry point itself take effect on its next invocation;
+changes to the long-running `get_diff_loop.ps1` require restarting that loop.
+
 ## Optional run scheduler
 
 Use `run.ps1` only as the Linux `run.sh` equivalent. In mode `1` or `2` with `is_exec=0`, it exits without restarting.

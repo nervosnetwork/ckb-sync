@@ -36,6 +36,7 @@ For Windows Task Scheduler, prefer `get_diff_task.ps1` for diff collection becau
 If Task Scheduler has quoting issues with PowerShell actions, use `get_diff_task.cmd auto` as the scheduled action.
 If Task Scheduler waits on PowerShell and leaves the task in `0x41301` running state, use `get_diff_task_detached.cmd auto`.
 See `docs/windows.md` for the current stable Windows deployment procedure.
+The Windows `run.ps1` and `get_diff_task.ps1` entry points also check for script updates every six hours through `update_scripts.ps1`, using the current branch's upstream and fast-forward-only pulls. Existing sync rounds continue normally.
 
 The Windows report reuses `sendMsg.py` and the same `.env` / `.without_restart_env` files.
 It includes `platform: Windows (PowerShell)` near the top of the report.

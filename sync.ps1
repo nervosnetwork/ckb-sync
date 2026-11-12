@@ -13,7 +13,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$CkbReleasePattern = "v0.210*"
+$CkbReleasePattern = "v0.211*"
 $MainnetAssumeValidTarget = ""
 $TestnetAssumeValidTarget = ""
 

@@ -14,6 +14,10 @@ $ErrorActionPreference = "Continue"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $taskLog = Join-Path $scriptDir "get_diff_task.log"
 
+if (Test-Path -LiteralPath (Join-Path $scriptDir "update_scripts.ps1")) {
+    & (Join-Path $scriptDir "update_scripts.ps1")
+}
+
 function Write-TaskLog {
     param([string]$Message)
 

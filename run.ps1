@@ -6,6 +6,10 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 Set-Location -LiteralPath $scriptDir
 
+if (Test-Path -LiteralPath (Join-Path $scriptDir "update_scripts.ps1")) {
+    & (Join-Path $scriptDir "update_scripts.ps1")
+}
+
 function Get-NowText {
     return (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 }
