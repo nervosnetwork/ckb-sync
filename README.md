@@ -1,4 +1,81 @@
 ## Usage
+
+### Check local script changes before a Linux test
+
+Start each published-package test from the committed `sync.sh`. From the
+`ckb-sync` checkout, inspect any local overrides from earlier runs.
+
+```bash
+git diff HEAD -- sync.sh
+```
+
+If the diff contains only edits you want to discard, restore the working copy.
+
+```bash
+git restore --source=HEAD --worktree -- sync.sh
+```
+
+The committed script leaves both assume-valid targets empty and keeps `cp ../ckb`
+commented out. Enable that copy only to test a binary you placed at `../ckb`.
+
+### Run private v0.211.0-rc4 on mainnet with an all-zero assume-valid target
+
+`run.sh ckb-private` selects the latest published `v0.211*` Release from
+`nervosnetwork/ckb-private`, downloads the Linux x86_64 package, and starts a
+fresh mainnet sync test. The new round clears the existing mainnet test data.
+The runner accepts a release source. An exact tag such as `v0.211.0-rc4` must
+match the latest release selected by the runner for this recipe.
+
+On first use, authenticate GitHub CLI as root with a GitHub account that can
+read the private repository.
+
+```bash
+sudo gh auth login --hostname github.com --web
+```
+
+After [reviewing local script changes](#check-local-script-changes-before-a-linux-test),
+run the block below from the checkout. It uses the runner's Release selection
+rule to check for `rc4` before restoring `sync.sh`, setting the all-zero target,
+and starting the test. If it reports another tag, stop here. The runner queries
+the latest release again at startup. The check leaves the version filter in
+`sync.sh` as committed.
+
+```bash
+if latest_tag=$(sudo gh api --hostname github.com repos/nervosnetwork/ckb-private/releases \
+  --jq '[.[] | select(.draft != true and (.published_at // "") != "") | select(.tag_name | startswith("v0.211"))] | sort_by([.published_at, .tag_name]) | last | .tag_name // empty') &&
+  [ "$latest_tag" = v0.211.0-rc4 ]; then
+    git restore --source=HEAD --worktree -- sync.sh &&
+      sed -i 's/^mainnet_assume_valid_target=.*/mainnet_assume_valid_target="0x0000000000000000000000000000000000000000000000000000000000000000"/' sync.sh &&
+      sudo bash run.sh ckb-private
+else
+    printf 'Expected v0.211.0-rc4, found %s. Sync was not started.\n' "${latest_tag:-no release}" >&2
+fi
+```
+
+After the mainnet RPC reports the selected version series, the runner sets
+`env.txt` to mode `1` and `is_exec=0` for a round without periodic restarts.
+A failed start preserves the previous state.
+
+If the all-zero target is only for this round, check `git diff HEAD -- sync.sh`
+after startup and restore the script once you confirm that the target is the
+only edit. The running node keeps the target it was started with.
+
+### Run public v0.210 on testnet without periodic restarts
+
+After [reviewing local script changes](#check-local-script-changes-before-a-linux-test),
+run this block from the checkout when ready to replace the current round and clear
+old testnet data. The committed empty `testnet_assume_valid_target` lets CKB use its
+built-in target. `env.txt` selects mode `2` and requests a new round. The runner
+command takes no arguments for this recipe.
+
+```bash
+git restore --source=HEAD --worktree -- sync.sh &&
+  printf '2\n1\n' | sudo tee env.txt >/dev/null &&
+  sudo bash run.sh
+```
+
+### Scheduled Linux tests
+
 ```bash
 # Check the active round every two hours; start a new round when env.txt requests it.
 20 */2 * * * cd /home/ckb/scz/ckb-sync && sudo bash run.sh >> run.log 2>&1
@@ -6,31 +83,13 @@
 10,30,50 * * * * cd /home/ckb/scz/ckb-sync && sudo bash get_diff.sh >> get_diff.log 2>&1
 ```
 
-Keep these cron entries unchanged. `run.sh` starts new rounds with public 210
-releases. `get_diff.sh` reports the running node; it does not select a release
-source or version.
-
-For a one-off private 211 mainnet round, use:
-
-```bash
-cd /home/ckb/scz/ckb-sync && git pull --ff-only && sudo bash run.sh ckb-private
-```
-
-`run.sh ckb-private` always starts a fresh mainnet round without periodic
-restarts, even when `env.txt` says a previous round is already running. After
-the mainnet RPC reports the selected version series, it creates or updates
-`env.txt` to `1` and `0`. A failed
-start preserves the previous state. The source choice applies only to this
-invocation; subsequent scheduled new rounds still select public 210.
-
-Use `sudo bash run.sh ckb` to manually start a fresh public 210 mainnet round.
-With no arguments, `sudo bash run.sh` keeps following `env.txt` as before; it
-selects public 210 whenever a new round is needed.
+With no arguments, `sudo bash run.sh` follows `env.txt` and selects public 210
+whenever a new round is needed. Use `sudo bash run.sh ckb` to manually start a
+fresh public 210 mainnet round.
 
 `run.sh` and `get_diff.sh` share a per-directory lock. A manual run waits for an
 active runner or collector to finish; scheduled invocations skip while startup
 is in progress. The two cron entries can stay enabled when using `run.sh`.
-Private startup requires `sudo gh auth login` with private repository access.
 
 ## Release source
 
