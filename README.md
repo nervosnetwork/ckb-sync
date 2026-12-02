@@ -90,9 +90,10 @@ fresh public 210 mainnet round.
 `run.sh` and `get_diff.sh` share a per-directory lock. A manual run waits for an
 active runner or collector to finish; scheduled invocations skip while startup
 is in progress. The two cron entries can stay enabled when using `run.sh`.
-During the 180-second periodic restart delay, manual runs can start and the
-collector skips its check. At the end of the delay, the runner skips the old
-restart if `env.txt` is missing or the round has changed.
+During the 180-second periodic restart delay, explicit manual runs can start.
+Scheduled runs and the collector skip the delay window. At the end of the
+delay, the runner skips the old restart if `env.txt` is missing or the round
+has changed.
 
 ## Release source
 

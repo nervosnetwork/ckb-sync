@@ -31,6 +31,13 @@ if [[ $# -eq 1 ]]; then
 	mode="1"
 	is_exec="1"
 else
+	# A pending restart still owns the scheduled round, even if env.txt was deleted.
+	exec 8> .ckb-sync-restart.lock || exit 1
+	if ! flock -n 8; then
+		echo "[info] A periodic restart is already pending"
+		exit 0
+	fi
+
 	if [[ ! -f env.txt ]]; then
 		echo "1" >env.txt
 		echo "1" >>env.txt
@@ -79,12 +86,6 @@ if [[ "$is_exec" == "0" ]]; then
 		exit 0
 		;;
 	3 | 4)
-		exec 8> .ckb-sync-restart.lock || exit 1
-		if ! flock -n 8; then
-			echo "[info] A periodic restart is already pending"
-			exit 0
-		fi
-
 		checkout_dir=$PWD
 		if [[ "$mode" == "3" ]]; then
 			node_dirs=(mainnet_ckb_*_x86_64-unknown-linux-gnu)
@@ -124,6 +125,10 @@ if [[ "$is_exec" == "0" ]]; then
 		;;
 	*) ;;
 	esac
+fi
+
+if [[ $# -eq 0 ]]; then
+	exec 8>&-
 fi
 
 case "$mode" in

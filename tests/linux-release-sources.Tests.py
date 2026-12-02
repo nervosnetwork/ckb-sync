@@ -375,11 +375,17 @@ class LinuxReleaseSources(unittest.TestCase):
         self.assertEqual((self.root / "env.txt").read_text(), "3\n0\n")
 
     def test_scheduled_restart_skips_when_round_state_is_deleted(self):
+        state_path = self.root / "env.txt"
         with self.scheduled_restart_waiting():
-            (self.root / "env.txt").unlink()
+            state_path.unlink()
+            scheduled = self.run_wrapper()
+            self.assertEqual(scheduled.returncode, 0, scheduled.stdout + scheduled.stderr)
+            self.assertIn("A periodic restart is already pending", scheduled.stdout)
+            self.assertFalse(state_path.exists())
+            self.assertFalse(any(action[:2] == ["bash", "sync.sh"] for action in self.actions()))
 
         self.assertFalse(any(action[0] == "setsid" for action in self.actions()))
-        self.assertFalse((self.root / "env.txt").exists())
+        self.assertFalse(state_path.exists())
 
     def test_scheduled_restart_skips_when_node_directory_is_replaced_at_same_path(self):
         with self.scheduled_restart_waiting():
