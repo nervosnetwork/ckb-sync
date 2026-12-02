@@ -14,14 +14,13 @@ if ! command -v flock >/dev/null 2>&1; then
 	exit 1
 fi
 exec 9> .ckb-sync-run.lock || exit 1
-if [[ $# -eq 1 ]]; then
-	echo "[info] Waiting for any active sync/report task before starting a new round"
-	flock 9 || exit 1
-else
-	if ! flock -n 9; then
+if ! flock -n 9; then
+	if [[ $# -eq 0 ]]; then
 		echo "[info] Another sync/report task is running; skip this scheduled invocation"
 		exit 0
 	fi
+	echo "[info] Another sync/report task holds the lock; waiting to start a new round"
+	flock 9 || exit 1
 fi
 
 PORT_MAINNET=8114
@@ -80,19 +79,48 @@ if [[ "$is_exec" == "0" ]]; then
 		exit 0
 		;;
 	3 | 4)
+		exec 8> .ckb-sync-restart.lock || exit 1
+		if ! flock -n 8; then
+			echo "[info] A periodic restart is already pending"
+			exit 0
+		fi
+
+		checkout_dir=$PWD
+		if [[ "$mode" == "3" ]]; then
+			node_dirs=(mainnet_ckb_*_x86_64-unknown-linux-gnu)
+		else
+			node_dirs=(testnet_ckb_*_x86_64-unknown-linux-gnu)
+		fi
+		if [[ ${#node_dirs[@]} -ne 1 || ! -d "${node_dirs[0]}" ]]; then
+			echo "[error] Expected exactly one node directory for restart mode=$mode" >&2
+			exit 1
+		fi
+		cd -- "${node_dirs[0]}" || exit 1
 		kill_ckb "$PORT_MAINNET"
 		kill_ckb "$PORT_TESTNET"
 
-		if [[ "$mode" == "3" ]]; then
-			cd mainnet_ckb_*_x86_64-unknown-linux-gnu || exit
-			sleep 180
-			setsid -f ./ckb run >/dev/null 2>&1 </dev/null 9>&-
-		else
-			cd testnet_ckb_*_x86_64-unknown-linux-gnu || exit
-			sleep 180
-			setsid -f ./ckb run >/dev/null 2>&1 </dev/null 9>&-
+		# Only serialize periodic countdowns during the delay. Keep this working
+		# directory so we can detect if another round replaces it by name.
+		echo "[info] Waiting 180 seconds before periodic restart (mode=$mode)"
+		exec 9>&-
+		sleep 180 8>&- || exit 1
+		exec 9> "$checkout_dir/.ckb-sync-run.lock" || exit 1
+		flock 9 8>&- || exit 1
+
+		if [[ ! . -ef "$checkout_dir/${node_dirs[0]}" ||
+			! -f "$checkout_dir/env.txt" ||
+			$(sed -n '1p' "$checkout_dir/env.txt") != "$mode" ||
+			$(sed -n '2p' "$checkout_dir/env.txt") != "0" ]]; then
+			echo "[info] Skipped periodic restart because the test round changed"
+			exit 0
 		fi
-		exit 0
+		if sudo lsof -t -iTCP:"$PORT_MAINNET" -sTCP:LISTEN >/dev/null 2>&1 ||
+			sudo lsof -t -iTCP:"$PORT_TESTNET" -sTCP:LISTEN >/dev/null 2>&1; then
+			echo "[info] Skipped periodic restart because a CKB RPC port is already listening"
+			exit 0
+		fi
+		setsid -f ./ckb run >/dev/null 2>&1 </dev/null 8>&- 9>&-
+		exit $?
 		;;
 	*) ;;
 	esac
