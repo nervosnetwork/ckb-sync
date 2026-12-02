@@ -10,6 +10,13 @@ if ! flock -n 9; then
 	echo "[info] A sync/report task is running; skip this collection"
 	exit 0
 fi
+# The runner releases the shared lock during a periodic restart's downtime.
+exec 8> .ckb-sync-restart.lock || exit 1
+if ! flock -n 8; then
+	echo "[info] A periodic restart is pending; skip this collection"
+	exit 0
+fi
+exec 8>&-
 
 current_day=$(TZ='Asia/Shanghai' date "+%Y-%m-%d")
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline sync.sh checks with temporary archives and simulated system tools."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import unittest
 
 SOURCE = Path(__file__).resolve().parents[1] / "sync.sh"
 DRIVER = r'''
-import fcntl, json, os, pathlib, shutil, subprocess, sys
+import fcntl, json, os, pathlib, shutil, subprocess, sys, time
 root = pathlib.Path(os.environ["CKB_TEST_FIXTURE"])
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -54,6 +55,8 @@ elif name in ("wget", "gh"):
     shutil.copyfile(root / "assets" / repo / asset, target)
 elif name == "sudo":
     if args[0] == "lsof":
+        if (root / "restart-waiting").exists():
+            sys.exit(1)
         print("4142" if any("8114" in arg for arg in args) else "4243")
     elif args[0] not in ("kill", "chown"):
         sys.exit(subprocess.call(args))
@@ -71,8 +74,26 @@ elif name == "lscpu":
     print("Model name: offline fixture CPU")
 elif name == "lsb_release":
     print("Description: offline fixture Linux")
-elif name in ("sleep", "setsid"):
-    pass
+elif name == "sleep":
+    if args == ["180"]:
+        (root / "restart-waiting").touch()
+        deadline = time.monotonic() + 8
+        while not (root / "restart-release").exists():
+            if time.monotonic() >= deadline:
+                (root / "restart-wait-timeout").touch()
+                sys.exit(1)
+            time.sleep(0.02)
+elif name == "setsid":
+    lock_fds = []
+    for fd in (8, 9):
+        try:
+            os.fstat(fd)
+        except OSError:
+            pass
+        else:
+            lock_fds.append(fd)
+    with (root / "actions.jsonl").open("a") as log:
+        log.write(json.dumps(["setsid_lock_fds", *lock_fds]) + "\n")
 elif name == "flock":
     try:
         fcntl.flock(int(args[-1]), fcntl.LOCK_EX | (fcntl.LOCK_NB if "-n" in args else 0))
@@ -306,6 +327,84 @@ class LinuxReleaseSources(unittest.TestCase):
         log = self.root / "actions.jsonl"
         if log.exists():
             log.unlink()
+
+    @contextmanager
+    def scheduled_restart_waiting(self):
+        self.prepare_run_fixture()
+        (self.root / "env.txt").write_text("3\n0\n")
+        pending = subprocess.Popen(
+            ["/bin/bash", "run.sh"], cwd=self.root, env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            waiting = self.root / "restart-waiting"
+            deadline = time.monotonic() + 5
+            while not waiting.exists() and pending.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(waiting.exists(), "Scheduled restart never entered the countdown")
+            yield pending
+        finally:
+            (self.root / "restart-release").touch()
+            try:
+                stdout, stderr = pending.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                pending.kill()
+                pending.communicate()
+                raise
+        self.assertEqual(pending.returncode, 0, stdout + stderr)
+        self.assertFalse((self.root / "restart-wait-timeout").exists())
+
+    def test_scheduled_restart_resumes_once_and_closes_child_lock_fds(self):
+        with self.scheduled_restart_waiting():
+            duplicate = self.run_wrapper()
+            self.assertEqual(duplicate.returncode, 0, duplicate.stdout + duplicate.stderr)
+            self.assertEqual(self.actions().count(["sleep", "180"]), 1)
+            self.assertFalse(any(action[0] == "setsid" for action in self.actions()))
+
+            shutil.copyfile(SOURCE.parent / "get_diff.sh", self.root / "get_diff.sh")
+            collector = subprocess.run(
+                ["/bin/bash", "get_diff.sh"], cwd=self.root, env=self.env,
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(collector.returncode, 0, collector.stdout + collector.stderr)
+            self.assertIn("A periodic restart is pending; skip this collection", collector.stdout)
+            self.assertFalse(any(action[0] == "curl" for action in self.actions()))
+
+        self.assertEqual(self.actions().count(["setsid", "-f", "./ckb", "run"]), 1)
+        self.assertEqual([action for action in self.actions() if action[0] == "setsid_lock_fds"], [["setsid_lock_fds"]])
+        self.assertEqual((self.root / "env.txt").read_text(), "3\n0\n")
+
+    def test_scheduled_restart_skips_when_round_state_is_deleted(self):
+        state_path = self.root / "env.txt"
+        with self.scheduled_restart_waiting():
+            state_path.unlink()
+            scheduled = self.run_wrapper()
+            self.assertEqual(scheduled.returncode, 0, scheduled.stdout + scheduled.stderr)
+            self.assertIn("A periodic restart is already pending", scheduled.stdout)
+            self.assertFalse(state_path.exists())
+            self.assertFalse(any(action[:2] == ["bash", "sync.sh"] for action in self.actions()))
+
+        self.assertFalse(any(action[0] == "setsid" for action in self.actions()))
+        self.assertFalse(state_path.exists())
+
+    def test_scheduled_restart_skips_when_node_directory_is_replaced_at_same_path(self):
+        with self.scheduled_restart_waiting():
+            self.old_dir.rename(self.root / "previous round")
+            self.old_dir.mkdir()
+
+        self.assertFalse(any(action[0] == "setsid" for action in self.actions()))
+        self.assertEqual((self.root / "env.txt").read_text(), "3\n0\n")
+
+    def test_manual_private_round_can_start_during_scheduled_restart_countdown(self):
+        with self.scheduled_restart_waiting() as pending:
+            (self.root / "env.txt").unlink()
+            result = self.run_wrapper("ckb-private")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIsNone(pending.poll(), "Manual sync finished only after the countdown ended")
+            self.assertIn(["bash", "sync.sh", "main", "0", "ckb-private", "--stop-both"], self.actions())
+            self.assertEqual((self.root / "env.txt").read_text(), "1\n0\n")
+
+        self.assertFalse(any(action[0] == "setsid" for action in self.actions()))
 
     def test_manual_source_forces_new_mainnet_round_and_updates_state(self):
         self.prepare_run_fixture()
