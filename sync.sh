@@ -33,7 +33,7 @@ fi
 # 留空表示自动选择最新 Release：
 #   - nervosnetwork/ckb         -> 最新正式版（排除 draft / prerelease / -rc 等预发布标签）
 #   - nervosnetwork/ckb-private -> 最新已发布版本（含正式版与 -rc，按语义化版本排序）
-# 如需临时锁定某个系列（如 "v0.211"）或精确 tag（如 "v0.211.0-rc4"），可手动填写。
+# 如需临时锁定版本，可手动填写系列（如 "v0.211"，匹配 v0.211.*）、精确 tag（如 "v0.211.0-rc4"）或前缀通配（如 "v0.211.0-rc*"）。
 ckb_version_prefix=""
 mainnet_assume_valid_target=""
 testnet_assume_valid_target=""
@@ -89,12 +89,12 @@ if [[ "$release_repo" == "ckb-private" ]]; then
 		echo "私有发布源需要 GitHub CLI (gh)，请先安装并登录有访问权限的账号" >&2
 		exit 1
 	fi
-	if ! releases_json=$(gh api --hostname github.com "repos/nervosnetwork/$release_repo/releases"); then
+	if ! releases_json=$(gh api --hostname github.com "repos/nervosnetwork/$release_repo/releases?per_page=100"); then
 		echo "无法读取私有 Release，请检查 gh 登录状态或 GH_TOKEN 权限" >&2
 		exit 1
 	fi
 else
-	if ! releases_json=$(curl -fsS "https://api.github.com/repos/nervosnetwork/ckb/releases"); then
+	if ! releases_json=$(curl -fsS "https://api.github.com/repos/nervosnetwork/ckb/releases?per_page=100"); then
 		echo "无法读取公开 Release" >&2
 		exit 1
 	fi
@@ -124,10 +124,21 @@ def parse_version:
 		  end) as $pre_key
 		| [($m.major | tonumber), ($m.minor | tonumber), ($m.patch | tonumber)] + $pre_key
 	  end;
-[
+($vp | endswith("*")) as $is_wild
+| ($vp | sub("\\*+$"; "")) as $vp_prefix
+| [
 	.[]
 	| select(.draft != true and .published_at != null and .published_at != "")
-	| select($vp == "" or ((.tag_name // "") | startswith($vp)))
+	| select(
+		$vp == ""
+		or (
+			if $is_wild then
+				((.tag_name // "") | startswith($vp_prefix))
+			else
+				((.tag_name // "") == $vp or ((.tag_name // "") | startswith($vp + ".")))
+			end
+		)
+	)
 	| select($allow_pre or (.prerelease != true))
 	| . as $rel
 	| parse_version as $ver
@@ -266,7 +277,9 @@ if [[ -n "${CKB_SYNC_EXPECTED_VERSION_FILE:-}" ]]; then
 	if [[ -z "$ckb_reported_version" ]]; then
 		ckb_reported_version="${ckb_version#v}"
 	fi
-	printf '%s\n' "$ckb_reported_version" >"$CKB_SYNC_EXPECTED_VERSION_FILE" || exit 1
+	if ! printf '%s\n' "$ckb_reported_version" >"$CKB_SYNC_EXPECTED_VERSION_FILE"; then
+		echo "[WARN] Failed to record expected CKB version to $CKB_SYNC_EXPECTED_VERSION_FILE" >&2
+	fi
 fi
 echo "release_repo: nervosnetwork/$release_repo" >>"$result_log"
 

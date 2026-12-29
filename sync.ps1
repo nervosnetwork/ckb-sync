@@ -22,7 +22,7 @@ $ErrorActionPreference = "Stop"
 # Leave empty to automatically pick the latest release:
 #   - nervosnetwork/ckb         -> latest stable release (excludes drafts, prereleases, and -rc tags)
 #   - nervosnetwork/ckb-private -> latest published release (includes stable and -rc, sorted by semver)
-# Set a wildcard pattern such as "v0.211*" or "v0.211.0-rc4" only for a temporary pin.
+# Set a series ("v0.211"), exact tag ("v0.211.0-rc4"), or trailing wildcard ("v0.211.0-rc*") only for a temporary pin.
 $CkbReleasePattern = ""
 $MainnetAssumeValidTarget = ""
 $TestnetAssumeValidTarget = ""
@@ -177,14 +177,33 @@ function ConvertTo-CkbReleaseVersionKey {
     }
 }
 
+function Test-CkbReleasePatternMatch {
+    param(
+        [string]$TagName,
+        [string]$Pattern
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Pattern)) {
+        return $true
+    }
+    if ([string]::IsNullOrEmpty($TagName)) {
+        return $false
+    }
+    if ($Pattern.EndsWith("*")) {
+        $prefix = $Pattern.TrimEnd("*")
+        return $TagName.StartsWith($prefix, [System.StringComparison]::Ordinal)
+    }
+    return ($TagName -ceq $Pattern) -or $TagName.StartsWith("$Pattern.", [System.StringComparison]::Ordinal)
+}
+
 function Get-LatestCkbRelease {
     if ($ReleaseRepo -eq "ckb-private") {
-        $json = Invoke-CkbGh -Arguments @("api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases")
+        $json = Invoke-CkbGh -Arguments @("api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases?per_page=100")
         $releases = $json | ConvertFrom-Json
     }
     else {
         $releases = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/nervosnetwork/ckb/releases" `
+            -Uri "https://api.github.com/repos/nervosnetwork/ckb/releases?per_page=100" `
             -Headers @{ "User-Agent" = "ckb-sync-windows" }
     }
 
@@ -194,7 +213,7 @@ function Get-LatestCkbRelease {
         if (-not $item -or $item.draft -or [string]::IsNullOrWhiteSpace([string]$item.published_at)) {
             continue
         }
-        if (-not [string]::IsNullOrWhiteSpace($CkbReleasePattern) -and ($item.tag_name -notlike $CkbReleasePattern)) {
+        if (-not (Test-CkbReleasePatternMatch -TagName ([string]$item.tag_name) -Pattern $CkbReleasePattern)) {
             continue
         }
         if (-not $allowPrerelease -and $item.prerelease) {

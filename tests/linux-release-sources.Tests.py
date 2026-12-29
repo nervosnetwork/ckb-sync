@@ -37,7 +37,7 @@ if name == "curl":
     else:
         print((root / "ckb.json").read_text())
 elif name == "gh" and args[0] == "api":
-    assert args == ["api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases"], args
+    assert args == ["api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases?per_page=100"], args
     print((root / "ckb-private.json").read_text())
 elif name in ("wget", "gh"):
     if (root / "fail-download").exists(): sys.exit(8)
@@ -604,6 +604,66 @@ class LinuxReleaseSources(unittest.TestCase):
         self.assertIn("env.txt was not updated", result.stderr)
         self.assertEqual((self.root / "env.txt").read_text(), "2\n0\n")
         self.assertEqual(list(self.root.glob(".ckb-sync-expected-version.*")), [])
+
+    def test_manual_version_pin_semantics_and_local_binary_override(self):
+        # 1) Series pin "v0.211" matches v0.211.1 but must NOT match v0.2110.0.
+        self.releases["ckb"].append(self.release("ckb", "v0.2110.0", "2026-12-31T00:00:00Z"))
+        self.write_releases("ckb")
+        original_sync = (self.root / "sync.sh").read_text()
+        (self.root / "sync.sh").write_text(original_sync.replace('ckb_version_prefix=""', 'ckb_version_prefix="v0.211"', 1))
+        result = self.run_sync("main", "0", "ckb")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Latest CKB version: v0.211.1\n", result.stdout)
+
+        # 2) Exact tag pin "v0.212.0-rc4" must NOT match "v0.212.0-rc40".
+        self.releases["ckb-private"].extend([
+            self.release("ckb-private", "v0.212.0-rc4", "2026-12-21T00:00:00Z"),
+            self.release("ckb-private", "v0.212.0-rc40", "2026-12-24T00:00:00Z"),
+        ])
+        self.write_releases("ckb-private")
+        (self.root / "sync.sh").write_text(original_sync.replace('ckb_version_prefix=""', 'ckb_version_prefix="v0.212.0-rc4"', 1))
+        result = self.run_sync("main", "0", "ckb-private")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Latest CKB version: v0.212.0-rc4\n", result.stdout)
+
+        # 3) Wildcard pin "v0.213.0-rc*" on public ckb allows prereleases and picks rc2 over rc1.
+        (self.root / "sync.sh").write_text(original_sync.replace('ckb_version_prefix=""', 'ckb_version_prefix="v0.213.0-rc*"', 1))
+        result = self.run_sync("main", "0", "ckb")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Latest CKB version: v0.213.0-rc2\n", result.stdout)
+
+        # 4) Local `cp ../ckb` override records the overridden binary's version for run.sh RPC check.
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        shutil.copyfile(SOURCE.parent / "run.sh", checkout / "run.sh")
+        local_ckb = self.root / "ckb"
+        local_ckb.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then\n'
+            "  printf '%s\\n' 'ckb 0.210.0 (localoverride 2026-12-29)'\n"
+            'elif [ "$1" = "init" ]; then\n'
+            "  printf '%s\\n' 'spec = \"specs/mainnet.toml\"' 'listen_address = \"127.0.0.1:8114\"' 'modules = [\"Chain\"]' > ckb.toml\n"
+            "fi\n"
+        )
+        local_ckb.chmod(0o755)
+        (checkout / "sync.sh").write_text(
+            original_sync.replace(
+                '# cp ../ckb "${LABEL}_ckb_${ckb_version}_x86_64-unknown-linux-gnu/ckb"',
+                'cp ../ckb "${LABEL}_ckb_${ckb_version}_x86_64-unknown-linux-gnu/ckb"',
+                1,
+            )
+        )
+        (checkout / "env.txt").write_text("2\n0\n")
+        (self.root / "rpc-response.json").write_text(
+            json.dumps({"result": {"version": "0.210.0 (localoverride 2026-12-29)"}})
+        )
+        result = subprocess.run(
+            ["/bin/bash", str(checkout / "run.sh"), "ckb"],
+            cwd=checkout, env=self.env, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((checkout / "env.txt").read_text(), "1\n0\n")
+        self.assertEqual(list(checkout.glob(".ckb-sync-expected-version.*")), [])
 
 
 if __name__ == "__main__":

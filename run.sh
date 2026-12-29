@@ -140,7 +140,7 @@ cleanup_expected_version_file() {
 trap cleanup_expected_version_file EXIT
 
 if [[ $# -eq 1 ]]; then
-	expected_version_file=$(mktemp .ckb-sync-expected-version.XXXXXX) || exit 1
+	expected_version_file=$(mktemp "$PWD/.ckb-sync-expected-version.XXXXXX") || exit 1
 fi
 
 case "$mode" in

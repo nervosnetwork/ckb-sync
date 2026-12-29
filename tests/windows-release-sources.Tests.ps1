@@ -62,7 +62,7 @@ $script:failure = ""
 function Invoke-RestMethod {
     param([string]$Uri, $Headers, [int]$TimeoutSec)
     $script:publicCalls++
-    Assert-True ($Uri -match '/repos/nervosnetwork/ckb/releases') "Public source requested the wrong repository."
+    Assert-True ($Uri -match '/repos/nervosnetwork/ckb/releases\?per_page=100$') "Public source requested the wrong repository or page size."
     if ($script:failure -eq "api") { throw "fixture API failure" }
     return $script:releases
 }
@@ -78,7 +78,7 @@ function Invoke-CkbGh {
     $script:ghCalls.Add(@($Arguments))
     if ($script:failure -eq "auth") { throw "fixture gh authentication failure" }
     if ($Arguments[0] -eq "api") {
-        Assert-True (($Arguments -join ' ') -match 'nervosnetwork/ckb-private/releases') "Private API requested the wrong repository."
+        Assert-True (($Arguments -join ' ') -match 'nervosnetwork/ckb-private/releases\?per_page=100') "Private API requested the wrong repository or page size."
         Assert-True (($Arguments -join ' ') -match '--hostname github\.com') "Private API did not explicitly select github.com."
         return (ConvertTo-Json -InputObject @($script:releases) -Depth 8 -Compress)
     }
@@ -173,7 +173,33 @@ try {
     $script:failure = ""
     $script:releases = @($draftRelease)
     Assert-Throws { Get-LatestCkbRelease } "A missing published private release must fail."
-    Write-Host "PASS: public stable-only and private semver discovery remain separate, ignore drafts/prereleases appropriately, and never fall back after private errors."
+
+    # Temporary pin parity checks: series boundary, exact tag vs prefix collision, and wildcard RC pin.
+    $seriesCollisionRelease = New-FixtureRelease "v0.2110.0" "2026-12-31T00:00:00Z"
+    $script:releases = @($backportRelease, $publicRelease, $seriesCollisionRelease)
+    $ReleaseRepo = "ckb"
+    $CkbReleasePattern = "v0.211"
+    $release = Get-LatestCkbRelease
+    Assert-True ($release.tag_name -eq "v0.211.1") "Series pin v0.211 must match v0.211.* without matching v0.2110.0."
+
+    $privateRc4 = New-FixtureRelease "v0.212.0-rc4" "2026-12-21T00:00:00Z"
+    $privateRc4.prerelease = $false
+    $privateRc40 = New-FixtureRelease "v0.212.0-rc40" "2026-12-24T00:00:00Z"
+    $privateRc40.prerelease = $false
+    $script:releases = @($privateRc4, $privateRc40)
+    $ReleaseRepo = "ckb-private"
+    $CkbReleasePattern = "v0.212.0-rc4"
+    $release = Get-LatestCkbRelease
+    Assert-True ($release.tag_name -eq "v0.212.0-rc4") "Exact pin v0.212.0-rc4 must not match v0.212.0-rc40."
+
+    $script:releases = @($publicRelease, $publicRcRelease, $unflaggedPublicRc)
+    $ReleaseRepo = "ckb"
+    $CkbReleasePattern = "v0.213.0-rc*"
+    $release = Get-LatestCkbRelease
+    Assert-True ($release.tag_name -eq "v0.213.0-rc2") "Wildcard RC pin v0.213.0-rc* on public ckb must allow matching RCs."
+    $CkbReleasePattern = ""
+
+    Write-Host "PASS: public stable-only, private semver, and manual pin discovery remain consistent and never fall back after private errors."
 
     $script:publicZip = Join-Path $fixtureDir "public fixture.zip"
     $script:privateZip = Join-Path $fixtureDir "private fixture.zip"
