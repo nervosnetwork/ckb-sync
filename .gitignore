@@ -9,6 +9,7 @@ update_scripts.log
 .release-cache/
 .ckb-sync-run.lock
 .ckb-sync-restart.lock
+.ckb-sync-expected-version.*
 *.report.lock
 kubernetes/ckb
 kubernetes/Dockerfile

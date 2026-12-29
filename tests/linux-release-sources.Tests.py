@@ -32,7 +32,7 @@ if name == "curl":
         else:
             actions = [json.loads(line) for line in (root / "actions.jsonl").read_text().splitlines()]
             sync = next(action for action in reversed(actions) if action[:2] == ["bash", "sync.sh"])
-            version = "0.211.0-rc3" if sync[4] == "ckb-private" else "0.210.0"
+            version = "0.212.0-rc10" if sync[4] == "ckb-private" else "0.212.0"
             print(json.dumps({"result": {"version": version}}))
     else:
         print((root / "ckb.json").read_text())
@@ -137,21 +137,37 @@ class LinuxReleaseSources(unittest.TestCase):
         (self.old_dir / "chain-data").write_text("existing round")
         (self.root / "env.txt").write_text("1\n0\n")
         self.releases = {}
-        for repo, prefix in (("ckb", "v0.210"), ("ckb-private", "v0.211")):
-            releases = [
-                self.release(repo, prefix + ".0-rc3", "2026-11-12T10:00:00Z"),
-                self.release(repo, "v0.999.0", "2026-12-31T10:00:00Z"),
-                self.release(repo, prefix + ".0-rc1", "2026-11-01T10:00:00Z"),
-            ]
-            draft = self.release(repo, prefix + ".9", "2026-12-31T10:00:00Z")
-            draft["draft"] = True
-            releases.extend([
-                draft,
-                {"tag_name": prefix + ".10", "published_at": None, "assets": []},
-                {"tag_name": prefix + ".11", "published_at": "", "assets": []},
-            ])
-            self.releases[repo] = releases
-            self.write_releases(repo)
+        public_draft = self.release("ckb", "v0.999.0", "2026-12-31T10:00:00Z")
+        public_draft["draft"] = True
+        public_pre = self.release("ckb", "v0.213.0-rc1", "2026-12-30T10:00:00Z")
+        public_pre["prerelease"] = True
+        self.releases["ckb"] = [
+            self.release("ckb", "v0.211.1", "2026-12-29T10:00:00Z"),
+            self.release("ckb", "v0.212.0", "2026-12-28T10:00:00Z"),
+            self.release("ckb", "v0.210.0", "2026-09-17T10:00:00Z"),
+            public_pre,
+            # Unflagged prerelease tag must still be excluded for public stable sync.
+            self.release("ckb", "v0.213.0-rc2", "2026-12-30T11:00:00Z"),
+            {"tag_name": "nightly-20261231", "published_at": "2026-12-31T12:00:00Z", "assets": []},
+            public_draft,
+            {"tag_name": "v0.214.0", "published_at": None, "assets": []},
+            {"tag_name": "v0.215.0", "published_at": "", "assets": []},
+        ]
+        self.write_releases("ckb")
+
+        private_draft = self.release("ckb-private", "v0.999.0", "2026-12-31T10:00:00Z")
+        private_draft["draft"] = True
+        self.releases["ckb-private"] = [
+            self.release("ckb-private", "v0.211.0", "2026-12-20T10:00:00Z"),
+            self.release("ckb-private", "v0.212.0-beta.1", "2026-12-20T12:00:00Z"),
+            self.release("ckb-private", "v0.212.0-rc2", "2026-12-21T10:00:00Z"),
+            self.release("ckb-private", "v0.212.0-rc9", "2026-12-22T10:00:00Z"),
+            self.release("ckb-private", "v0.212.0-rc10", "2026-12-23T10:00:00Z"),
+            private_draft,
+            {"tag_name": "v0.213.0-rc1", "published_at": None, "assets": []},
+            {"tag_name": "v0.213.0-rc2", "published_at": "", "assets": []},
+        ]
+        self.write_releases("ckb-private")
 
     def tearDown(self):
         self.temp.cleanup()
@@ -161,12 +177,12 @@ class LinuxReleaseSources(unittest.TestCase):
         asset_dir = self.root / "assets" / repo
         asset_dir.mkdir(parents=True, exist_ok=True)
         content_dir = self.root / "archive contents" / repo / version
-        content_dir.mkdir(parents=True)
+        content_dir.mkdir(parents=True, exist_ok=True)
         ckb = content_dir / "ckb"
         ckb.write_text(
             "#!/bin/sh\n"
             'if [ "$1" = "--version" ]; then\n'
-            f"  printf '%s\\n' 'ckb {version} fixture {repo}'\n"
+            f"  printf '%s\\n' 'ckb {version.lstrip('v')} (fixture {repo})'\n"
             'elif [ "$1" = "init" ]; then\n'
             "  printf '%s\\n' 'spec = \"specs/mainnet.toml\"' 'listen_address = \"127.0.0.1:8114\"' 'modules = [\"Chain\"]' > ckb.toml\n"
             "fi\n"
@@ -174,7 +190,7 @@ class LinuxReleaseSources(unittest.TestCase):
         ckb.chmod(0o755)
         with tarfile.open(asset_dir / asset, "w:gz") as archive:
             archive.add(content_dir, arcname=f"ckb_{version}_x86_64-unknown-linux-gnu")
-        return {"tag_name": version, "published_at": published, "assets": [{"name": asset}]}
+        return {"tag_name": version, "published_at": published, "draft": False, "prerelease": False, "assets": [{"name": asset}]}
 
     def write_releases(self, repo):
         (self.root / f"{repo}.json").write_text(json.dumps(self.releases[repo]))
@@ -195,23 +211,24 @@ class LinuxReleaseSources(unittest.TestCase):
         self.assertEqual((self.old_dir / "chain-data").read_text(), "existing round")
         self.assertEqual((self.root / "env.txt").read_text(), "1\n0\n")
 
-    def test_default_is_public_210_and_does_not_need_gh(self):
+    def test_default_is_latest_public_stable_and_ignores_prereleases_and_backports(self):
         (self.bin / "gh").unlink()
         (self.root / "release_repo.txt").write_text("ckb-private\n")
         self.env["CKB_SYNC_RELEASE_REPO"] = "ckb-private"
         result = self.run_sync("main", "0")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Latest CKB version: v0.210.0-rc3", result.stdout)
+        self.assertIn("Latest CKB version: v0.212.0", result.stdout)
         self.assertTrue(any(action[0] == "wget" for action in self.actions()))
         report = next(self.root.glob("without_restart_result_*.log")).read_text()
         self.assertIn("release_repo: nervosnetwork/ckb", report)
-        self.assertIn("fixture ckb\n", report)
+        self.assertIn("(fixture ckb)\n", report)
+        self.assertIn("https://github.com/nervosnetwork/ckb/blob/v0.212.0/util/constant/src/latest_assume_valid_target.rs", report)
         self.assertTrue(any(action[:2] == ["setsid", "-f"] for action in self.actions()))
 
-    def test_private_211_and_stop_both_use_authenticated_gh(self):
+    def test_private_latest_semver_picks_rc10_over_rc9_and_ga_over_rc(self):
         result = self.run_sync("test", "1", "ckb-private", "--stop-both")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Latest CKB version: v0.211.0-rc3", result.stdout)
+        self.assertIn("Latest CKB version: v0.212.0-rc10", result.stdout)
         self.assertFalse(any(action[0] in ("wget", "curl") for action in self.actions()))
         self.assertIn(["sudo", "kill", "4142"], self.actions())
         self.assertIn(["sudo", "kill", "4243"], self.actions())
@@ -227,13 +244,21 @@ class LinuxReleaseSources(unittest.TestCase):
         self.assertTrue(self.old_dir.exists(), "Testnet initialization must preserve mainnet data")
         report = next(self.root.glob("result_*.log")).read_text()
         self.assertIn("release_repo: nervosnetwork/ckb-private", report)
-        self.assertIn("fixture ckb-private\n", report)
+        self.assertIn("(fixture ckb-private)\n", report)
+        self.assertIn("https://github.com/nervosnetwork/ckb-private/blob/v0.212.0-rc10/util/constant/src/latest_assume_valid_target.rs", report)
+
+        # Stable GA must beat RC of the same major.minor.patch even with an earlier timestamp.
+        self.releases["ckb-private"].append(self.release("ckb-private", "v0.212.0", "2026-12-22T00:00:00Z"))
+        self.write_releases("ckb-private")
+        result = self.run_sync("test", "1", "ckb-private")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Latest CKB version: v0.212.0\n", result.stdout)
 
     def test_missing_release_or_asset_never_stops_either_network(self):
         for missing in ("release", "asset"):
             with self.subTest(missing=missing):
                 self.releases["ckb-private"] = [] if missing == "release" else [
-                    {"tag_name": "v0.211.0-rc3", "published_at": "2026-11-12T10:00:00Z", "assets": []}
+                    {"tag_name": "v0.212.0-rc10", "published_at": "2026-12-23T10:00:00Z", "draft": False, "prerelease": False, "assets": []}
                 ]
                 self.write_releases("ckb-private")
                 self.assert_no_stop(self.run_sync("main", "0", "ckb-private", "--stop-both"))
@@ -248,7 +273,7 @@ class LinuxReleaseSources(unittest.TestCase):
                 elif failure in ("invalid-archive", "unrelated-archive"):
                     cache = self.root / ".release-cache/ckb-private"
                     cache.mkdir(parents=True, exist_ok=True)
-                    path = cache / "ckb_v0.211.0-rc3_x86_64-unknown-linux-gnu.tar.gz"
+                    path = cache / "ckb_v0.212.0-rc10_x86_64-unknown-linux-gnu.tar.gz"
                     if failure == "invalid-archive":
                         path.write_text("broken archive")
                     else:
@@ -263,13 +288,11 @@ class LinuxReleaseSources(unittest.TestCase):
                     marker.unlink()
 
     def test_same_tag_caches_are_separate_between_repositories(self):
-        # Same prefix can be chosen by both sources later. Use a private fixture
-        # matching its current 211 prefix while seeding a public cache/legacy tar
-        # with identical filename to prove source isolation independently of tags.
-        version = "v0.211.0-rc3"
+        version = "v0.212.0"
         asset = f"ckb_{version}_x86_64-unknown-linux-gnu.tar.gz"
         public_asset = self.root / "assets/ckb" / asset
-        self.release("ckb", version, "2026-11-12T10:00:00Z")
+        self.releases["ckb-private"].append(self.release("ckb-private", version, "2026-12-28T10:00:00Z"))
+        self.write_releases("ckb-private")
         public_cache = self.root / ".release-cache/ckb"
         public_cache.mkdir(parents=True)
         shutil.copyfile(public_asset, public_cache / asset)
@@ -278,7 +301,7 @@ class LinuxReleaseSources(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(any(action[:3] == ["gh", "release", "download"] for action in self.actions()))
         report = next(self.root.glob("without_restart_result_*.log")).read_text()
-        self.assertIn("fixture ckb-private\n", report)
+        self.assertIn("(fixture ckb-private)\n", report)
         self.assertTrue((public_cache / asset).exists())
         self.assertTrue((self.root / ".release-cache/ckb-private" / asset).exists())
 
@@ -311,7 +334,17 @@ class LinuxReleaseSources(unittest.TestCase):
 
     def prepare_run_fixture(self, exit_code=0):
         shutil.copyfile(SOURCE.parent / "run.sh", self.root / "run.sh")
-        (self.root / "sync.sh").write_text(f"#!/bin/bash\nexit {exit_code}\n")
+        (self.root / "sync.sh").write_text(
+            "#!/bin/bash\n"
+            "if [[ -n \"${CKB_SYNC_EXPECTED_VERSION_FILE:-}\" ]]; then\n"
+            "  if [[ \"${3:-ckb}\" == \"ckb-private\" ]]; then\n"
+            "    printf '%s\\n' '0.212.0-rc10' >\"$CKB_SYNC_EXPECTED_VERSION_FILE\"\n"
+            "  else\n"
+            "    printf '%s\\n' '0.212.0' >\"$CKB_SYNC_EXPECTED_VERSION_FILE\"\n"
+            "  fi\n"
+            "fi\n"
+            f"exit {exit_code}\n"
+        )
 
     def run_wrapper(self, *args, from_other_directory=False):
         other = self.root / "different working directory"
@@ -510,6 +543,8 @@ class LinuxReleaseSources(unittest.TestCase):
         (self.root / "env.txt").write_text("2\n0\n")
         code = (
             "import os, pathlib, time; "
+            "vf = os.environ.get('CKB_SYNC_EXPECTED_VERSION_FILE'); "
+            "pathlib.Path(vf).write_text('0.212.0-rc10\\n') if vf else None; "
             "pathlib.Path(os.environ['CKB_TEST_FIXTURE']).joinpath('sync-ready').touch(); "
             "time.sleep(3)"
         )
@@ -544,6 +579,31 @@ class LinuxReleaseSources(unittest.TestCase):
             if manual.poll() is None:
                 manual.terminate()
                 manual.communicate(timeout=5)
+
+    def test_manual_run_end_to_end_verifies_dynamic_version_from_real_sync_sh(self):
+        shutil.copyfile(SOURCE.parent / "run.sh", self.root / "run.sh")
+        for source, expected_rpc in (
+            ("ckb", "0.212.0 (fixture ckb)"),
+            ("ckb-private", "0.212.0-rc10 (fixture ckb-private)"),
+        ):
+            with self.subTest(source=source):
+                self.clear_actions()
+                (self.root / "env.txt").write_text("2\n0\n")
+                (self.root / "rpc-response.json").write_text(json.dumps({"result": {"version": expected_rpc}}))
+                result = self.run_wrapper(source)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((self.root / "env.txt").read_text(), "1\n0\n")
+                self.assertEqual(list(self.root.glob(".ckb-sync-expected-version.*")), [])
+
+        # RC RPC version must not satisfy a public stable expected version.
+        self.clear_actions()
+        (self.root / "env.txt").write_text("2\n0\n")
+        (self.root / "rpc-response.json").write_text(json.dumps({"result": {"version": "0.212.0-rc10 (fixture ckb-private)"}}))
+        result = self.run_wrapper("ckb")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("env.txt was not updated", result.stderr)
+        self.assertEqual((self.root / "env.txt").read_text(), "2\n0\n")
+        self.assertEqual(list(self.root.glob(".ckb-sync-expected-version.*")), [])
 
 
 if __name__ == "__main__":

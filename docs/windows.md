@@ -48,16 +48,17 @@ is_exec=0 do not start/reinitialize again in this round
 ## Public and private releases
 
 Scheduled `run.ps1` always starts new rounds from the public
-`nervosnetwork/ckb` repository, selecting the most recently published `v0.210*`
-release. Manual `sync.ps1` defaults to the same public 210 series. Select private
-211 releases explicitly for one manual invocation:
+`nervosnetwork/ckb` repository, automatically selecting the latest stable semver
+release (`vX.Y.Z`, excluding drafts, prereleases, and `-rc` tags). Manual `sync.ps1`
+defaults to the same latest public release. Select private releases explicitly for
+one manual invocation:
 
 ```powershell
-# Default or explicit public 210, mainnet.
+# Default or explicit latest public stable, mainnet.
 powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0
 powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 -ReleaseRepo ckb
 
-# Private 211, mainnet or testnet.
+# Latest private release (including -rc), mainnet or testnet.
 powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 -ReleaseRepo ckb-private
 powershell -ExecutionPolicy Bypass -File .\sync.ps1 test 0 -ReleaseRepo ckb-private
 
@@ -65,9 +66,9 @@ powershell -ExecutionPolicy Bypass -File .\sync.ps1 test 0 -ReleaseRepo ckb-priv
 powershell -ExecutionPolicy Bypass -File .\sync.ps1 main 0 47.131.93.120 -ReleaseRepo ckb-private
 ```
 
-Private sync selects the most recently published `v0.211*` release from
-`nervosnetwork/ckb-private`. The source choice applies only to that invocation;
-later scheduled new rounds use public 210. On Linux, the corresponding manual
+Private sync selects the highest published semver release (including `-rc` tags)
+from `nervosnetwork/ckb-private`. The source choice applies only to that invocation;
+later scheduled new rounds return to the latest public stable release. On Linux, the corresponding manual
 commands are `sudo bash sync.sh main 0 ckb-private` and
 `sudo bash sync.sh test 0 ckb-private`.
 
@@ -105,7 +106,7 @@ if ($LASTEXITCODE -eq 0) { "1`n0" | Set-Content -Encoding ASCII .\env.txt }
 
 For testnet, use `test` and set the first line of `env.txt` to `2`. The timer leaves
 a running mode `1`/`2` round in place. Once collection completes that round and advances
-`env.txt`, the next scheduled new round uses public 210 again. Ensure the chosen
+`env.txt`, the next scheduled new round uses the latest public stable release again. Ensure the chosen
 mode is enabled in `mode_sequence.txt`.
 
 Offline release-source regression checks:
@@ -169,8 +170,8 @@ local edit conflicts with an upstream change, resolve it manually before updates
 can resume. `env.txt`, credentials, and node data are preserved.
 
 Updating scripts does not restart or upgrade a running CKB process. The existing
-round finishes normally; the next scheduled new round uses public `v0.210*`
-releases. Private `v0.211*` releases require a manual `-ReleaseRepo ckb-private`
+round finishes normally; the next scheduled new round uses the latest public stable
+release. Private releases require a manual `-ReleaseRepo ckb-private`
 invocation. Each collector invocation loads `get_diff.ps1` from disk after the
 check. Changes to an entry point itself take effect on its next invocation;
 changes to the long-running `get_diff_loop.ps1` require restarting that loop.

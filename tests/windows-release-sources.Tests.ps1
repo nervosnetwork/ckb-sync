@@ -135,36 +135,50 @@ try {
     Assert-Throws { Resolve-ReleaseRepo -Value "wrong-repository" } "Unknown release repositories must fail."
     Write-Host "PASS: public remains the default; private requires an explicit argument, independent of local settings."
 
-    $publicRelease = New-FixtureRelease "v0.210.3" "2026-11-10T00:00:00Z"
-    $privateRelease = New-FixtureRelease "v0.211.0-rc3" "2026-11-11T00:00:00Z"
-    $newerPrivateRelease = New-FixtureRelease "v0.211.0-rc4" "2026-11-12T00:00:00Z"
-    $draftRelease = New-FixtureRelease "v0.211.0-rc5" "2026-11-13T00:00:00Z"
+    $backportRelease = New-FixtureRelease "v0.211.1" "2026-12-29T00:00:00Z"
+    $publicRelease = New-FixtureRelease "v0.212.0" "2026-12-28T00:00:00Z"
+    $publicRcRelease = New-FixtureRelease "v0.213.0-rc1" "2026-12-30T00:00:00Z"
+    $unflaggedPublicRc = New-FixtureRelease "v0.213.0-rc2" "2026-12-30T01:00:00Z"
+    $unflaggedPublicRc.prerelease = $false
+    $nonSemverRelease = New-FixtureRelease "nightly-20261231" "2026-12-31T00:00:00Z"
+    $nonSemverRelease.prerelease = $false
+    $privateOldStable = New-FixtureRelease "v0.211.0" "2026-12-20T00:00:00Z"
+    $privateRc2 = New-FixtureRelease "v0.212.0-rc2" "2026-12-21T00:00:00Z"
+    $privateRc9 = New-FixtureRelease "v0.212.0-rc9" "2026-12-22T00:00:00Z"
+    $privateRelease = New-FixtureRelease "v0.212.0-rc10" "2026-12-23T00:00:00Z"
+    $privateRelease.prerelease = $false
+    $draftRelease = New-FixtureRelease "v0.999.0" "2026-12-31T12:00:00Z"
     $draftRelease.draft = $true
     $draftRelease.published_at = $null
-    $script:releases = @($draftRelease, $newerPrivateRelease, $publicRelease, $privateRelease)
+    $script:releases = @($draftRelease, $nonSemverRelease, $publicRcRelease, $unflaggedPublicRc, $backportRelease, $publicRelease)
     $ReleaseRepo = "ckb"
-    $CkbReleasePattern = "v0.210*"
+    $CkbReleasePattern = ""
     $release = Get-LatestCkbRelease
-    Assert-True ($release.tag_name -eq "v0.210.3") "Public selection must stay on v0.210*."
+    Assert-True ($release.tag_name -eq "v0.212.0") "Public selection must pick the highest stable semver and ignore prereleases and older-series backports."
     Assert-True ($script:ghCalls.Count -eq 0) "Public release discovery unexpectedly required gh."
     $beforePublicCalls = $script:publicCalls
+    $script:releases = @($draftRelease, $privateOldStable, $privateRc2, $privateRc9, $privateRelease)
     $ReleaseRepo = "ckb-private"
-    $CkbReleasePattern = "v0.211*"
+    $CkbReleasePattern = ""
     $release = Get-LatestCkbRelease
-    Assert-True ($release.tag_name -eq "v0.211.0-rc4") "Private selection did not choose the newest published v0.211 release."
+    Assert-True ($release.tag_name -eq "v0.212.0-rc10") "Private selection must use numeric RC semver order (rc10 > rc9 > rc2)."
     Assert-True ($script:publicCalls -eq $beforePublicCalls) "Private discovery fell back to the public API."
+    $privateGa = New-FixtureRelease "v0.212.0" "2026-12-22T00:00:00Z"
+    $script:releases = @($privateRelease, $privateGa)
+    $release = Get-LatestCkbRelease
+    Assert-True ($release.tag_name -eq "v0.212.0") "Private selection must rank stable GA above RC of the same major.minor.patch."
     $script:failure = "auth"
     Assert-Throws { Get-LatestCkbRelease } "Private authentication failure must fail instead of falling back."
     Assert-True ($script:publicCalls -eq $beforePublicCalls) "Authentication failure contacted the public API."
     $script:failure = ""
-    $script:releases = @($publicRelease)
-    Assert-Throws { Get-LatestCkbRelease } "A missing private release must fail."
-    Write-Host "PASS: public v0.210 and private v0.211 discovery remain separate, use publication order, and never fall back after private errors."
+    $script:releases = @($draftRelease)
+    Assert-Throws { Get-LatestCkbRelease } "A missing published private release must fail."
+    Write-Host "PASS: public stable-only and private semver discovery remain separate, ignore drafts/prereleases appropriately, and never fall back after private errors."
 
     $script:publicZip = Join-Path $fixtureDir "public fixture.zip"
     $script:privateZip = Join-Path $fixtureDir "private fixture.zip"
-    $publicDirectory = "ckb_v0.210.3_x86_64-pc-windows-msvc"
-    $privateDirectory = "ckb_v0.211.0-rc3_x86_64-pc-windows-msvc"
+    $publicDirectory = "ckb_v0.212.0_x86_64-pc-windows-msvc"
+    $privateDirectory = "ckb_v0.212.0-rc10_x86_64-pc-windows-msvc"
     New-FixtureZip $script:publicZip @("$publicDirectory/ckb.exe") "public fixture"
     New-FixtureZip $script:privateZip @("$privateDirectory/ckb.exe") "private fixture"
     Test-CkbReleaseArchive -Path $script:publicZip -ExpectedDirectory $publicDirectory
@@ -194,11 +208,12 @@ try {
     $script:failure = ""
     Write-Host "PASS: public assets download without gh; private assets use the authenticated gh path and propagate download errors."
 
-    $script:releases = @($publicRelease, $privateRelease)
+    $script:releases = @($publicRelease, $backportRelease, $publicRcRelease)
     Invoke-FixturePreflight "ckb"
     Assert-True (Test-Path -LiteralPath (Join-Path $fixtureDir ".release-cache/ckb/$($publicRelease.assets[0].name)")) "Public cache is not separated by repository."
     Assert-True ($script:stopCalls -gt 0) "Valid public preflight never reached the intended process-stop boundary."
     $script:stopCalls = 0
+    $script:releases = @($privateOldStable, $privateRelease)
     Invoke-FixturePreflight "ckb-private"
     Assert-True (Test-Path -LiteralPath (Join-Path $fixtureDir ".release-cache/ckb-private/$($privateRelease.assets[0].name)")) "Private cache is not separated by repository."
     Assert-True ($script:stopCalls -gt 0) "Valid private preflight never reached the intended process-stop boundary."
@@ -211,9 +226,10 @@ try {
         $script:privateZip = Join-Path $fixtureDir "private fixture.zip"
         switch ($failureCase) {
             "auth" { $script:failure = "auth" }
-            "no-release" { $script:releases = @($publicRelease) }
+            "no-release" { $script:releases = @($draftRelease) }
             "no-asset" {
-                $withoutAsset = New-FixtureRelease "v0.211.0-rc3" "2026-11-11T00:00:00Z"
+                $withoutAsset = New-FixtureRelease "v0.212.0-rc10" "2026-12-23T00:00:00Z"
+                $withoutAsset.prerelease = $false
                 $withoutAsset.assets = @()
                 $script:releases = @($withoutAsset)
             }
