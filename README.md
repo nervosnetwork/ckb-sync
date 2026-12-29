@@ -25,7 +25,9 @@ ordered by semver) from `nervosnetwork/ckb-private`, downloads the Linux x86_64
 package, and starts a fresh mainnet sync test. The new round clears the existing
 mainnet test data. The runner accepts a release source; to pin temporarily, set
 `ckb_version_prefix` in `sync.sh` to a series (`v0.211`), exact tag (`v0.211.0-rc4`),
-or trailing wildcard (`v0.211.0-rc*`) before starting.
+or trailing wildcard (`v0.211.0-rc*`) before starting (without a trailing `*`,
+matching is exact or dot-delimited by series only; add `*` for general prefix
+matching).
 
 On first use, authenticate GitHub CLI as root with a GitHub account that can
 read the private repository.

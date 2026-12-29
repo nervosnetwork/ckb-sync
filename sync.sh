@@ -232,15 +232,11 @@ else
 	sudo rm -rf testnet_ckb_*_x86_64-unknown-linux-gnu
 fi
 
-# 解包一次，然后拷贝/移动出目标目录
+# 解包并移动到目标网络目录，避免主网残留未重命名的 ckb_v* 解压目录
 sudo rm -rf "ckb_${ckb_version}_x86_64-unknown-linux-gnu"
 tar xzf "$archive_path" || exit 1
 
-if [[ "$NET" == "main" ]]; then
-	cp -r "ckb_${ckb_version}_x86_64-unknown-linux-gnu" "mainnet_ckb_${ckb_version}_x86_64-unknown-linux-gnu"
-else
-	mv "ckb_${ckb_version}_x86_64-unknown-linux-gnu" "testnet_ckb_${ckb_version}_x86_64-unknown-linux-gnu"
-fi
+mv "ckb_${ckb_version}_x86_64-unknown-linux-gnu" "${LABEL}_ckb_${ckb_version}_x86_64-unknown-linux-gnu" || exit 1
 
 # 如需让同步测试跑当前目录上一级的本地 ckb 二进制，取消下面这行注释。
 # cp ../ckb "${LABEL}_ckb_${ckb_version}_x86_64-unknown-linux-gnu/ckb"
