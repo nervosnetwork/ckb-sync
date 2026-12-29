@@ -18,13 +18,14 @@ git restore --source=HEAD --worktree -- sync.sh
 The committed script leaves both assume-valid targets empty and keeps `cp ../ckb`
 commented out. Enable that copy only to test a binary you placed at `../ckb`.
 
-### Run private v0.211.0-rc4 on mainnet with an all-zero assume-valid target
+### Run latest private release on mainnet with an all-zero assume-valid target
 
-`run.sh ckb-private` selects the latest published `v0.211*` Release from
-`nervosnetwork/ckb-private`, downloads the Linux x86_64 package, and starts a
-fresh mainnet sync test. The new round clears the existing mainnet test data.
-The runner accepts a release source. An exact tag such as `v0.211.0-rc4` must
-match the latest release selected by the runner for this recipe.
+`run.sh ckb-private` selects the latest published Release (including `-rc` tags,
+ordered by semver) from `nervosnetwork/ckb-private`, downloads the Linux x86_64
+package, and starts a fresh mainnet sync test. The new round clears the existing
+mainnet test data. The runner accepts a release source; to pin temporarily, set
+`ckb_version_prefix` in `sync.sh` to a series (`v0.211`), exact tag (`v0.211.0-rc4`),
+or trailing wildcard (`v0.211.0-rc*`) before starting.
 
 On first use, authenticate GitHub CLI as root with a GitHub account that can
 read the private repository.
@@ -34,25 +35,15 @@ sudo gh auth login --hostname github.com --web
 ```
 
 After [reviewing local script changes](#check-local-script-changes-before-a-linux-test),
-run the block below from the checkout. It uses the runner's Release selection
-rule to check for `rc4` before restoring `sync.sh`, setting the all-zero target,
-and starting the test. If it reports another tag, stop here. The runner queries
-the latest release again at startup. The check leaves the version filter in
-`sync.sh` as committed.
+restore `sync.sh`, set the all-zero target, and start the private round:
 
 ```bash
-if latest_tag=$(sudo gh api --hostname github.com repos/nervosnetwork/ckb-private/releases \
-  --jq '[.[] | select(.draft != true and (.published_at // "") != "") | select(.tag_name | startswith("v0.211"))] | sort_by([.published_at, .tag_name]) | last | .tag_name // empty') &&
-  [ "$latest_tag" = v0.211.0-rc4 ]; then
-    git restore --source=HEAD --worktree -- sync.sh &&
-      sed -i 's/^mainnet_assume_valid_target=.*/mainnet_assume_valid_target="0x0000000000000000000000000000000000000000000000000000000000000000"/' sync.sh &&
-      sudo bash run.sh ckb-private
-else
-    printf 'Expected v0.211.0-rc4, found %s. Sync was not started.\n' "${latest_tag:-no release}" >&2
-fi
+git restore --source=HEAD --worktree -- sync.sh &&
+  sed -i 's/^mainnet_assume_valid_target=.*/mainnet_assume_valid_target="0x0000000000000000000000000000000000000000000000000000000000000000"/' sync.sh &&
+  sudo bash run.sh ckb-private
 ```
 
-After the mainnet RPC reports the selected version series, the runner sets
+After the mainnet RPC reports the started binary's version, the runner sets
 `env.txt` to mode `1` and `is_exec=0` for a round without periodic restarts.
 A failed start preserves the previous state.
 
@@ -60,7 +51,7 @@ If the all-zero target is only for this round, check `git diff HEAD -- sync.sh`
 after startup and restore the script once you confirm that the target is the
 only edit. The running node keeps the target it was started with.
 
-### Run public v0.210 on testnet without periodic restarts
+### Run latest public release on testnet without periodic restarts
 
 After [reviewing local script changes](#check-local-script-changes-before-a-linux-test),
 run this block from the checkout when ready to replace the current round and clear
@@ -83,9 +74,9 @@ git restore --source=HEAD --worktree -- sync.sh &&
 10,30,50 * * * * cd /home/ckb/scz/ckb-sync && sudo bash get_diff.sh >> get_diff.log 2>&1
 ```
 
-With no arguments, `sudo bash run.sh` follows `env.txt` and selects public 210
-whenever a new round is needed. Use `sudo bash run.sh ckb` to manually start a
-fresh public 210 mainnet round.
+With no arguments, `sudo bash run.sh` follows `env.txt` and selects the latest
+stable public release whenever a new round is needed. Use `sudo bash run.sh ckb`
+to manually start a fresh latest public mainnet round.
 
 `run.sh` and `get_diff.sh` share a per-directory lock. A manual run waits for an
 active runner or collector to finish; scheduled invocations skip while startup
@@ -98,25 +89,28 @@ has changed.
 ## Release source
 
 Scheduled no-argument `run.sh` and `run.ps1` always start new rounds from the public
-`nervosnetwork/ckb` repository, selecting the most recently published `v0.210*`
-release. Manual sync defaults to the same public 210 series. Private 211 releases
-are selected only by an explicit argument for that manual invocation:
+`nervosnetwork/ckb` repository, automatically selecting the latest stable semver
+release (`vX.Y.Z`, excluding drafts, GitHub prereleases, and `-rc` tags so public
+RCs and older-branch backports never disrupt scheduled rounds). Manual sync defaults
+to the same latest public release. Private releases are selected only by an explicit
+argument for that manual invocation, picking the highest semver published release
+(including `-rc` tags):
 
-| Invocation | Repository | Release prefix |
+| Invocation | Repository | Selection rule |
 | --- | --- | --- |
-| Scheduled `run.sh` / `run.ps1` | `nervosnetwork/ckb` | `v0.210*` |
-| Manual sync with no source argument, or `ckb` | `nervosnetwork/ckb` | `v0.210*` |
-| Manual sync with `ckb-private` | `nervosnetwork/ckb-private` | `v0.211*` |
+| Scheduled `run.sh` / `run.ps1` | `nervosnetwork/ckb` | Latest stable semver (`vX.Y.Z`) |
+| Manual sync with no source argument, or `ckb` | `nervosnetwork/ckb` | Latest stable semver (`vX.Y.Z`) |
+| Manual sync with `ckb-private` | `nervosnetwork/ckb-private` | Latest published semver (stable + `-rc`) |
 
 On Linux, prefer `run.sh ckb-private` above for automatic round-state updates.
 The lower-level `sync.sh` keeps its optional third source argument:
 
 ```bash
 cd /home/ckb/scz/ckb-sync
-sudo bash sync.sh main 0              # Public 210, mainnet.
-sudo bash sync.sh main 0 ckb          # Explicit public 210, mainnet.
-sudo bash sync.sh main 0 ckb-private  # Private 211, mainnet.
-sudo bash sync.sh test 0 ckb-private  # Private 211, testnet.
+sudo bash sync.sh main 0              # Latest public stable, mainnet.
+sudo bash sync.sh main 0 ckb          # Explicit latest public stable, mainnet.
+sudo bash sync.sh main 0 ckb-private  # Latest private release, mainnet.
+sudo bash sync.sh test 0 ckb-private  # Latest private release, testnet.
 ```
 
 On Windows, use `-ReleaseRepo`. The existing third positional argument remains
@@ -174,7 +168,7 @@ if ($LASTEXITCODE -eq 0) { "1`n0" | Set-Content -Encoding ASCII .\env.txt }
 
 For testnet, use `test` and write mode `2` instead of `1`. Modes `1`/`2` with
 `is_exec=0` let the current manual round continue. After that round completes,
-the next scheduled new round returns to public 210 automatically.
+the next scheduled new round returns to the latest public release automatically.
 
 ## Manual Linux restart
 ```bash

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# No arguments: follow env.txt for the scheduled public 210 cycle.
+# No arguments: follow env.txt for the scheduled latest public release cycle.
 # An explicit source: start one fresh mainnet round, then return to that cycle.
 if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "ckb" && "$1" != "ckb-private" ) ]]; then
 	echo "用法: bash run.sh [ckb|ckb-private]" >&2
@@ -131,10 +131,22 @@ if [[ $# -eq 0 ]]; then
 	exec 8>&-
 fi
 
+expected_version_file=""
+cleanup_expected_version_file() {
+	if [[ -n "$expected_version_file" ]]; then
+		rm -f -- "$expected_version_file"
+	fi
+}
+trap cleanup_expected_version_file EXIT
+
+if [[ $# -eq 1 ]]; then
+	expected_version_file=$(mktemp "$PWD/.ckb-sync-expected-version.XXXXXX") || exit 1
+fi
+
 case "$mode" in
 1)
 	echo "$current_time Run mode=1 -> bash sync.sh main 0 $release_repo"
-	bash sync.sh main 0 "$release_repo" --stop-both 9>&- || exit $?
+	CKB_SYNC_EXPECTED_VERSION_FILE="$expected_version_file" bash sync.sh main 0 "$release_repo" --stop-both 9>&- || exit $?
 	;;
 2)
 	echo "$current_time Run mode=2 → bash sync.sh test 0"
@@ -157,15 +169,20 @@ esac
 if [[ $# -eq 1 ]]; then
 	# sync.sh launches CKB in the background; a successful shell exit alone does
 	# not prove that the requested node started. Check its RPC version first.
-	expected_version="0.210."
-	if [[ "$release_repo" == "ckb-private" ]]; then expected_version="0.211."; fi
+	expected_version=""
+	IFS= read -r expected_version <"$expected_version_file" || true
+	expected_version="${expected_version%$'\r'}"
+	if [[ -z "$expected_version" ]]; then
+		echo "[error] Expected CKB version was not recorded by sync.sh; env.txt was not updated" >&2
+		exit 1
+	fi
 	ready=0
 	for ((attempt = 0; attempt < 30; attempt++)); do
 		if curl -fsS --noproxy '*' --max-time 2 \
 			-H 'Content-Type: application/json' \
 			-d '{"id":1,"jsonrpc":"2.0","method":"local_node_info","params":[]}' \
 			http://127.0.0.1:8114 2>/dev/null |
-			jq -e --arg prefix "$expected_version" '(.result.version // "") | startswith($prefix)' >/dev/null 2>&1; then
+			jq -e --arg expected "$expected_version" '(.result.version // "") as $v | $v != "" and ($v == $expected or ($v | startswith($expected + " ")))' >/dev/null 2>&1; then
 			ready=1
 			break
 		fi

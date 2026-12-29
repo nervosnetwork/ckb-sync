@@ -30,10 +30,11 @@ if [[ "$RESTART_FLAG" != "0" && "$RESTART_FLAG" != "1" ]]; then
 fi
 
 # 0x0000000000000000000000000000000000000000000000000000000000000000
-ckb_version_prefix="v0.210"
-if [[ "$release_repo" == "ckb-private" ]]; then
-	ckb_version_prefix="v0.211"
-fi
+# 留空表示自动选择最新 Release：
+#   - nervosnetwork/ckb         -> 最新正式版（排除 draft / prerelease / -rc 等预发布标签）
+#   - nervosnetwork/ckb-private -> 最新已发布版本（含正式版与 -rc，按语义化版本排序）
+# 如需临时锁定版本，可手动填写系列（如 "v0.211"，匹配 v0.211.*）、精确 tag（如 "v0.211.0-rc4"）或前缀通配（如 "v0.211.0-rc*"）。
+ckb_version_prefix=""
 mainnet_assume_valid_target=""
 testnet_assume_valid_target=""
 
@@ -82,35 +83,88 @@ else
 	ASSUME_VALID_TARGET="$testnet_assume_valid_target"
 fi
 
-if [[ -z "$ASSUME_VALID_TARGET" ]]; then
-	ASSUME_VALID_TARGET_REPORT="[latest_assume_valid_target.rs](https://github.com/nervosnetwork/ckb/blob/rc/${ckb_version_prefix}.x/util/constant/src/latest_assume_valid_target.rs)"
-else
-	ASSUME_VALID_TARGET_REPORT="$ASSUME_VALID_TARGET"
-fi
-
 # -------- 确认版本和安装包成功后，再停止现有节点 --------
 if [[ "$release_repo" == "ckb-private" ]]; then
 	if ! command -v gh >/dev/null 2>&1; then
 		echo "私有发布源需要 GitHub CLI (gh)，请先安装并登录有访问权限的账号" >&2
 		exit 1
 	fi
-	if ! releases_json=$(gh api --hostname github.com "repos/nervosnetwork/$release_repo/releases"); then
+	if ! releases_json=$(gh api --hostname github.com "repos/nervosnetwork/$release_repo/releases?per_page=100"); then
 		echo "无法读取私有 Release，请检查 gh 登录状态或 GH_TOKEN 权限" >&2
 		exit 1
 	fi
 else
-	if ! releases_json=$(curl -fsS "https://api.github.com/repos/nervosnetwork/ckb/releases"); then
+	if ! releases_json=$(curl -fsS "https://api.github.com/repos/nervosnetwork/ckb/releases?per_page=100"); then
 		echo "无法读取公开 Release" >&2
 		exit 1
 	fi
 fi
 
-if ! release_json=$(printf '%s' "$releases_json" | jq -ce --arg vp "$ckb_version_prefix" \
-	'[.[] | select(.draft != true and .published_at != null and .published_at != "") | select(.tag_name | startswith($vp))] | sort_by([.published_at, .tag_name]) | last // empty'); then
-	echo "Cannot find CKB release matching $ckb_version_prefix in nervosnetwork/$release_repo" >&2
+allow_prerelease=false
+if [[ "$release_repo" == "ckb-private" || "$ckb_version_prefix" == *-* ]]; then
+	allow_prerelease=true
+fi
+
+release_jq_filter='
+def parse_version:
+	(.tag_name // "") as $tag
+	| ([$tag | capture("^v(?<major>[0-9]+)\\.(?<minor>[0-9]+)\\.(?<patch>[0-9]+)(?:-(?<pre>.+))?$")] | first) as $m
+	| if $m == null then null
+	  else
+		($m.pre // "") as $pre
+		| (if $pre == "" then
+			[1, 3, "", 0]
+		  else
+			([$pre | capture("^(?<label>[A-Za-z]+)(?<num>[0-9]+)$")] | first) as $pm
+			| if $pm != null then
+				[0, (if ($pm.label | ascii_downcase) == "rc" then 2 else 1 end), ($pm.label | ascii_downcase), ($pm.num | tonumber)]
+			  else
+				[0, 0, $pre, 0]
+			  end
+		  end) as $pre_key
+		| [($m.major | tonumber), ($m.minor | tonumber), ($m.patch | tonumber)] + $pre_key
+	  end;
+($vp | endswith("*")) as $is_wild
+| ($vp | sub("\\*+$"; "")) as $vp_prefix
+| [
+	.[]
+	| select(.draft != true and .published_at != null and .published_at != "")
+	| select(
+		$vp == ""
+		or (
+			if $is_wild then
+				((.tag_name // "") | startswith($vp_prefix))
+			else
+				((.tag_name // "") == $vp or ((.tag_name // "") | startswith($vp + ".")))
+			end
+		)
+	)
+	| select($allow_pre or (.prerelease != true))
+	| . as $rel
+	| parse_version as $ver
+	| select($ver != null)
+	| select($allow_pre or ($ver[3] == 1))
+	| {rel: $rel, key: ($ver + [.published_at, (.tag_name // "")])}
+]
+| sort_by(.key)
+| last
+| .rel // empty
+'
+
+if ! release_json=$(printf '%s' "$releases_json" | jq -ce --arg vp "$ckb_version_prefix" --argjson allow_pre "$allow_prerelease" "$release_jq_filter"); then
+	if [[ -n "$ckb_version_prefix" ]]; then
+		echo "Cannot find CKB release matching $ckb_version_prefix in nervosnetwork/$release_repo" >&2
+	else
+		echo "Cannot find CKB release in nervosnetwork/$release_repo" >&2
+	fi
 	exit 1
 fi
 ckb_version=$(printf '%s' "$release_json" | jq -r '.tag_name')
+if [[ -z "$ASSUME_VALID_TARGET" ]]; then
+	ASSUME_VALID_TARGET_REPORT="[latest_assume_valid_target.rs](https://github.com/nervosnetwork/${release_repo}/blob/${ckb_version}/util/constant/src/latest_assume_valid_target.rs)"
+else
+	ASSUME_VALID_TARGET_REPORT="$ASSUME_VALID_TARGET"
+fi
 echo "Release repository: nervosnetwork/$release_repo"
 echo "Latest CKB version: $ckb_version"
 tar_name="ckb_${ckb_version}_x86_64-unknown-linux-gnu.tar.gz"
@@ -213,6 +267,19 @@ if [[ "$NET" == "main" ]]; then
 	"./mainnet_ckb_${ckb_version}_x86_64-unknown-linux-gnu/ckb" --version >"$result_log"
 else
 	"./testnet_ckb_${ckb_version}_x86_64-unknown-linux-gnu/ckb" --version >"$result_log"
+fi
+if [[ -n "${CKB_SYNC_EXPECTED_VERSION_FILE:-}" ]]; then
+	ckb_reported_version=""
+	IFS= read -r ckb_reported_version <"$result_log" || true
+	ckb_reported_version="${ckb_reported_version%$'\r'}"
+	ckb_reported_version="${ckb_reported_version#ckb }"
+	ckb_reported_version="${ckb_reported_version#v}"
+	if [[ -z "$ckb_reported_version" ]]; then
+		ckb_reported_version="${ckb_version#v}"
+	fi
+	if ! printf '%s\n' "$ckb_reported_version" >"$CKB_SYNC_EXPECTED_VERSION_FILE"; then
+		echo "[WARN] Failed to record expected CKB version to $CKB_SYNC_EXPECTED_VERSION_FILE" >&2
+	fi
 fi
 echo "release_repo: nervosnetwork/$release_repo" >>"$result_log"
 

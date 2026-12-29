@@ -19,7 +19,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$CkbReleasePattern = if ($ReleaseRepo -eq "ckb-private") { "v0.211*" } else { "v0.210*" }
+# Leave empty to automatically pick the latest release:
+#   - nervosnetwork/ckb         -> latest stable release (excludes drafts, prereleases, and -rc tags)
+#   - nervosnetwork/ckb-private -> latest published release (includes stable and -rc, sorted by semver)
+# Set a series ("v0.211"), exact tag ("v0.211.0-rc4"), or trailing wildcard ("v0.211.0-rc*") only for a temporary pin.
+$CkbReleasePattern = ""
 $MainnetAssumeValidTarget = ""
 $TestnetAssumeValidTarget = ""
 
@@ -113,27 +117,138 @@ function Ensure-MetricsFirewallRule {
     }
 }
 
+function ConvertTo-CkbReleaseVersionKey {
+    param(
+        [string]$TagName,
+        [bool]$AllowPrerelease
+    )
+
+    if ([string]::IsNullOrWhiteSpace($TagName)) {
+        return $null
+    }
+
+    if (-not ($TagName -match '^v(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:-(?<pre>.+))?$')) {
+        return $null
+    }
+
+    $major = [long]$Matches['major']
+    $minor = [long]$Matches['minor']
+    $patch = [long]$Matches['patch']
+    $pre = $Matches['pre']
+
+    if ([string]::IsNullOrEmpty($pre)) {
+        return [pscustomobject]@{
+            Major    = $major
+            Minor    = $minor
+            Patch    = $patch
+            IsStable = 1
+            PreKind  = 3
+            PreLabel = ""
+            PreNum   = [long]0
+        }
+    }
+
+    if (-not $AllowPrerelease) {
+        return $null
+    }
+
+    if ($pre -match '^(?<label>[A-Za-z]+)(?<num>\d+)$') {
+        $label = $Matches['label'].ToLowerInvariant()
+        $preKind = if ($label -eq 'rc') { 2 } else { 1 }
+        return [pscustomobject]@{
+            Major    = $major
+            Minor    = $minor
+            Patch    = $patch
+            IsStable = 0
+            PreKind  = $preKind
+            PreLabel = $label
+            PreNum   = [long]$Matches['num']
+        }
+    }
+
+    return [pscustomobject]@{
+        Major    = $major
+        Minor    = $minor
+        Patch    = $patch
+        IsStable = 0
+        PreKind  = 0
+        PreLabel = $pre
+        PreNum   = [long]0
+    }
+}
+
+function Test-CkbReleasePatternMatch {
+    param(
+        [string]$TagName,
+        [string]$Pattern
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Pattern)) {
+        return $true
+    }
+    if ([string]::IsNullOrEmpty($TagName)) {
+        return $false
+    }
+    if ($Pattern.EndsWith("*")) {
+        $prefix = $Pattern.TrimEnd("*")
+        return $TagName.StartsWith($prefix, [System.StringComparison]::Ordinal)
+    }
+    return ($TagName -ceq $Pattern) -or $TagName.StartsWith("$Pattern.", [System.StringComparison]::Ordinal)
+}
+
 function Get-LatestCkbRelease {
     if ($ReleaseRepo -eq "ckb-private") {
-        $json = Invoke-CkbGh -Arguments @("api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases")
+        $json = Invoke-CkbGh -Arguments @("api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases?per_page=100")
         $releases = $json | ConvertFrom-Json
     }
     else {
         $releases = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/nervosnetwork/ckb/releases" `
+            -Uri "https://api.github.com/repos/nervosnetwork/ckb/releases?per_page=100" `
             -Headers @{ "User-Agent" = "ckb-sync-windows" }
     }
 
-    $release = $releases |
-        Where-Object { $_.tag_name -like $CkbReleasePattern -and -not $_.draft -and $_.published_at } |
-        Sort-Object { [datetime]$_.published_at } |
-        Select-Object -Last 1
+    $allowPrerelease = ($ReleaseRepo -eq "ckb-private") -or (-not [string]::IsNullOrWhiteSpace($CkbReleasePattern) -and $CkbReleasePattern.Contains("-"))
 
-    if (-not $release) {
-        throw "Cannot find CKB release matching $CkbReleasePattern in nervosnetwork/$ReleaseRepo"
+    $candidates = foreach ($item in @($releases)) {
+        if (-not $item -or $item.draft -or [string]::IsNullOrWhiteSpace([string]$item.published_at)) {
+            continue
+        }
+        if (-not (Test-CkbReleasePatternMatch -TagName ([string]$item.tag_name) -Pattern $CkbReleasePattern)) {
+            continue
+        }
+        if (-not $allowPrerelease -and $item.prerelease) {
+            continue
+        }
+        $ver = ConvertTo-CkbReleaseVersionKey -TagName ([string]$item.tag_name) -AllowPrerelease $allowPrerelease
+        if (-not $ver) {
+            continue
+        }
+        [pscustomobject]@{
+            Release     = $item
+            Major       = $ver.Major
+            Minor       = $ver.Minor
+            Patch       = $ver.Patch
+            IsStable    = $ver.IsStable
+            PreKind     = $ver.PreKind
+            PreLabel    = $ver.PreLabel
+            PreNum      = $ver.PreNum
+            PublishedAt = [datetime]$item.published_at
+            TagName     = [string]$item.tag_name
+        }
     }
 
-    return $release
+    $selected = @($candidates) |
+        Sort-Object Major, Minor, Patch, IsStable, PreKind, PreLabel, PreNum, PublishedAt, TagName |
+        Select-Object -Last 1
+
+    if (-not $selected) {
+        if (-not [string]::IsNullOrWhiteSpace($CkbReleasePattern)) {
+            throw "Cannot find CKB release matching $CkbReleasePattern in nervosnetwork/$ReleaseRepo"
+        }
+        throw "Cannot find CKB release in nervosnetwork/$ReleaseRepo"
+    }
+
+    return $selected.Release
 }
 
 function Resolve-ReleaseRepo {
