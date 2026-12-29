@@ -35,6 +35,7 @@ if name == "curl":
             version = "0.212.0-rc10" if sync[4] == "ckb-private" else "0.212.0"
             print(json.dumps({"result": {"version": version}}))
     else:
+        assert args == ["-fsS", "https://api.github.com/repos/nervosnetwork/ckb/releases?per_page=100"], args
         print((root / "ckb.json").read_text())
 elif name == "gh" and args[0] == "api":
     assert args == ["api", "--hostname", "github.com", "repos/nervosnetwork/ckb-private/releases?per_page=100"], args
@@ -223,6 +224,8 @@ class LinuxReleaseSources(unittest.TestCase):
         self.assertIn("release_repo: nervosnetwork/ckb", report)
         self.assertIn("(fixture ckb)\n", report)
         self.assertIn("https://github.com/nervosnetwork/ckb/blob/v0.212.0/util/constant/src/latest_assume_valid_target.rs", report)
+        self.assertTrue((self.root / "mainnet_ckb_v0.212.0_x86_64-unknown-linux-gnu").is_dir())
+        self.assertFalse((self.root / "ckb_v0.212.0_x86_64-unknown-linux-gnu").exists())
         self.assertTrue(any(action[:2] == ["setsid", "-f"] for action in self.actions()))
 
     def test_private_latest_semver_picks_rc10_over_rc9_and_ga_over_rc(self):
@@ -246,6 +249,8 @@ class LinuxReleaseSources(unittest.TestCase):
         self.assertIn("release_repo: nervosnetwork/ckb-private", report)
         self.assertIn("(fixture ckb-private)\n", report)
         self.assertIn("https://github.com/nervosnetwork/ckb-private/blob/v0.212.0-rc10/util/constant/src/latest_assume_valid_target.rs", report)
+        self.assertTrue((self.root / "testnet_ckb_v0.212.0-rc10_x86_64-unknown-linux-gnu").is_dir())
+        self.assertFalse((self.root / "ckb_v0.212.0-rc10_x86_64-unknown-linux-gnu").exists())
 
         # Stable GA must beat RC of the same major.minor.patch even with an earlier timestamp.
         self.releases["ckb-private"].append(self.release("ckb-private", "v0.212.0", "2026-12-22T00:00:00Z"))
